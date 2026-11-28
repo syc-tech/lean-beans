@@ -15,7 +15,7 @@ def run(call):
     def workspace(screen):
         account=None
         def active(op,**args):
-            if op in ("create","join","append","approve","compact","publish-profile"):
+            if op in ("subsprout","create","join","append","approve","compact","publish-profile"):
                 return call("stage",_account=account,op_name=op,args=args)
             return call(op,_account=account,**args)
         ui = Terminal(screen,active) if screen is not None else Console(active)
@@ -24,7 +24,7 @@ def run(call):
             try:
                 ws = active("workspace")
                 title = "Home   /   " + (ws["profile"] or ws["identity"])["name"]
-                options=sections+["Sprouts","Bounties & open tasks","Personal tasks","Personal notes","Staged changes ("+str(ws["stageCounts"].get("home",0)+ws["stageCounts"].get(ws["personal"],0))+")","Profile","People","Switch account","Quit"]
+                options=sections+["Sprouts","Bounties & open tasks","Personal tasks","Personal notes","Staged changes ("+str(ws["stageCounts"].get("home",0)+ws["stageCounts"].get(ws["personal"],0))+")","Profile","People","Peer servers","Switch account","Quit"]
                 index=ui.menu(title,options)
                 if index is None or options[index]=="Quit":return
                 selected=options[index]
@@ -38,6 +38,7 @@ def run(call):
                     group=next(g for g in ws["groups"] if g["id"]==ws["personal"])
                     ui.names={p["id"]:p["name"] for p in active("profiles")["items"]}
                     (ui.tasks if selected=="Personal tasks" else ui.modules)(group,ws)
+                elif selected=="Peer servers":ui.peer_servers(ws)
                 elif selected=="Profile":ui.profile_editor(ws)
                 elif selected=="People":ui.profiles()
                 else:
@@ -191,12 +192,15 @@ class Terminal:
             return
         else:
             gid=groups[idx-2]["id"]
+        self.open_sprout(gid)
+
+    def open_sprout(self,gid):
         profiles=self.call("profiles")["items"]
         self.names={p["id"]:p["name"] for p in profiles}
         while True:
             ws=self.call("workspace")
             g=next(g for g in ws["groups"] if g["id"]==gid)
-            options=["Notes and modules","Members and invitation","Sync","Tasks & bounties","Points","History","Object tree","Staged changes","Profile"]
+            options=["Notes and modules","Members and invitation","Sync","Tasks & bounties","Points","History","Object tree","Staged changes","Profile","Sub-sprouts"]
             index=self.menu(g["name"],options)
             if index is None:return
             choice=options[index]
@@ -205,6 +209,7 @@ class Terminal:
                 elif choice=="Profile":
                     self.profile_editor(ws,g)
                 elif choice=="Members and invitation":self.view(choice,g["invite"]+"\n\n"+"\n".join(g["members"]))
+                elif choice=="Sub-sprouts":self.subsprouts(g,ws)
                 elif choice=="Object tree":self.object_tree(g,ws)
                 elif choice=="Staged changes":self.staging(g["id"])
                 elif choice=="History":self.history(g)
@@ -213,6 +218,24 @@ class Terminal:
                 else:self.view("Sync complete","Unreachable members: "+str(self.call("refresh",gid=gid)))
             except Back:
                 continue
+
+    def peer_servers(self,ws):
+        peers=ws["configuredPeers"]
+        ids=list(peers)
+        options=["Add peer"]+[peers[key]+" · "+key[:12] for key in ids]
+        default=ws["defaultPeer"]
+        if default["id"]!=ws["identity"]["id"] and peers.get(default["id"])!=default["url"]:
+            options.append("Use default bootstrap")
+        idx=self.choose("Peer servers · "+ws["identity"]["name"],options)
+        if idx==0:
+            self.call("save-peer",id=self.input("Peer fingerprint").strip(),url=self.input("Peer URL").strip())
+        elif idx>len(ids):
+            self.call("save-peer",**default)
+        else:
+            key=ids[idx-1]
+            choice=self.choose(peers[key]+" · "+key,["Change URL","Remove peer"])
+            if choice==0:self.call("save-peer",id=key,url=self.input("New peer URL").strip())
+            else:self.call("remove-peer",id=key)
 
     def home(self,ws,section):
         if section=="Files":
@@ -353,6 +376,29 @@ class Terminal:
         else:
             self.call("publish-profile",name=name,description=description,revision=profile.get("revision",0))
 
+    def subsprouts(self,g,ws,anchor=None):
+        links=[e for e in g["events"] if e["kind"]=="subsprout" and (anchor is None or e["parents"]==[anchor])]
+        actions=["Create sub-sprout"] if g["committed"] else []
+        if not actions and not links:return
+        idx=self.choose("Sub-sprouts",actions+[e["title"] for e in links])
+        if idx<len(actions):
+            name=self.input("Sub-sprout name")
+            roster=g["members"]
+            selected=self.input("Member numbers, or all: "+"  ".join(f"{i+1} {self.person(k)}" for i,k in enumerate(roster)))
+            ids=roster
+            if selected.strip()!="all":
+                indices=[int(i) for i in selected.split()]
+                if not all(1<=i<=len(roster) for i in indices):raise ValueError("Choose members from the parent roster")
+                ids=[roster[i-1] for i in indices]
+            self.call("subsprout",gid=g["id"],anchor=anchor or g["id"],name=name,members=ids)
+            return
+        link=links[idx-len(actions)]
+        if not link["committed"]:self.inspect_event(g,link,ws["identity"]["id"])
+        elif any(child["id"]==link["child"] for child in ws["groups"]):self.open_sprout(link["child"])
+        elif ws["identity"]["id"] in link["charter"]["body"]["members"]:
+            if self.choose(link["title"],["Back","Stage membership in Home"]):self.call("join",invite=link["invite"])
+        else:self.view(link["title"],"Members: "+" ".join(link["charter"]["body"]["members"]))
+
     def tasks(self,g,ws):
         tasks=g["tasks"]
         requests=[b for b in ws["requests"] if b.get("sprout")==g["id"] or
@@ -379,10 +425,8 @@ class Terminal:
             if not task["committed"]:
                 self.inspect_event(g,next(e for e in g["events"] if e["id"]==task["id"]),ws["identity"]["id"])
                 return
-            if task["closed"]:
-                return
-            options=["Submit proof"]
-            if not task["publishing"]:
+            options=["Sub-sprouts"] if task["closed"] else ["Submit proof","Sub-sprouts"]
+            if not task["closed"] and not task["publishing"]:
                 options.append("Propose mesh publication")
             changes=[e for e in g["events"] if e["parents"]==[task["id"]] and e["kind"] in ("proof","publish-task")]
             idx=self.choose(task["description"],options+[e.get("term","Mesh publication")+" · "+e["id"][:12] for e in changes])
@@ -390,6 +434,9 @@ class Terminal:
                 self.inspect_event(g,changes[idx-len(options)],ws["identity"]["id"])
                 return
             action=options[idx]
+            if action=="Sub-sprouts":
+                self.subsprouts(g,ws,task["id"])
+                return
             event=dict(parents=[task["id"]],kind="publish-task")
             if action=="Submit proof":
                 refs=[e for e in g["events"] if e["kind"]=="reference" and e["committed"] and e["parents"][0]==task["id"]]

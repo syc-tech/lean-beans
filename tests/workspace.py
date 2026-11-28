@@ -9,7 +9,7 @@ from urllib.request import Request, urlopen
 from identities import cli, server
 
 
-def action(url, op, **args):
+def action(url, /, op, **args):
     req = Request(url + "/node/ui/" + op, data=json.dumps(args).encode(),
                   headers={"Origin": url, "Content-Type": "application/json"})
     try:

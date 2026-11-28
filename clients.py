@@ -24,7 +24,7 @@ WINDOW = "beans-window" + (".exe" if os.name == "nt" else "")
 PROJECT_MARKER = ".leanbeans-desktop-v1"
 
 
-def request(url, op, **args):
+def request(url, /, op, **args):
     req = Request(url+"/node/events",data=beans.pack(beans.bean_events.event("ui."+op,args)),
                   headers={"Origin":url,"Content-Type":"application/json"})
     try:

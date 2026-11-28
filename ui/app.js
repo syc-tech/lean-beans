@@ -40,7 +40,7 @@ function waiting(p,g,e,action){
 }
 const notice = msg => {$("#notice").textContent=msg;};
 async function api(op, data={}) {
-  if(["append","approve","create","join","compact","publish-profile"].includes(op)){data={op_name:op,args:data};op="stage";}
+  if(["subsprout","append","approve","create","join","compact","publish-profile"].includes(op)){data={op_name:op,args:data};op="stage";}
   const res=await fetch("/node/events",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({v:1,type:"ui."+op,data:{...data,_account:account}})});
   const value=await res.json(); if(!res.ok) throw Error(value.error || "Request failed"); return value;
 }
@@ -186,6 +186,28 @@ function seedForm(g){
   submit(f,"Share object");
 }
 let capabilitySection="modules";
+function childForm(container,g,anchor){
+  const f=form(fold(container,"Create sub-sprout"),"",async()=>{
+    await api("subsprout",{gid:g.id,anchor,name:name.value,members:checks.filter(c=>c.checked).map(c=>c.value)});
+    await stagedNotice();
+  });
+  const name=field(f,"Sub-sprout name");name.required=true;
+  const roster=add(f,"fieldset");add(roster,"legend","Child members");
+  const checks=g.members.map(id=>{
+    const l=add(roster,"label",undefined,"check"), c=add(l,"input");
+    c.type="checkbox";c.checked=true;c.value=id;c.disabled=id===ws.identity.id;member(l,id);return c;
+  });
+  submit(f,"Stage sub-sprout");
+}
+function childLink(container,g,e){
+  const row=add(container,"article");add(row,"h3",e.title);
+  members(add(row,"p","Child members: "),e.charter.body.members);
+  if(!e.committed){waiting(row,g,e,"approve the sub-sprout");objectActions(row,g,e);return;}
+  const local=ws.groups.find(x=>x.id===e.child);
+  if(local)button(row,"Open "+local.name,()=>openOwned(local));
+  else if(e.charter.body.members.includes(ws.identity.id))
+    button(row,"Stage membership",async()=>{await api("join",{invite:e.invite});tab="home";homeSection="Sprouts";await stagedNotice();});
+}
 function taskForm(g,parent){
   if(g.committed){
     const f=form(fold(view,parent===g.id?"Create task or bounty":"Create subtask"),"",()=>append(g,{kind:"task",parents:[parent],
@@ -207,6 +229,8 @@ function taskPage(g){
       (t.publication?"Published":t.publishing?"Publication pending":"Sprout only"),"meta");
     add(a,"pre",t.goal);members(add(a,"p","Reviewers: ","wrap"),t.required);
     if(!t.committed){const e=g.events.find(e=>e.id===t.id);waiting(a,g,e,"accept this task");objectActions(a,g,e);}
+    if(t.committed)childForm(a,g,t.id);
+    for(const e of g.events.filter(e=>e.kind==="subsprout"&&e.parents[0]===t.id))childLink(a,g,e);
     const publication=g.events.find(e=>e.kind==="publish-task"&&e.parents[0]===t.id);
     if(publication&&!t.publication){waiting(a,g,publication,"approve publication");objectActions(a,g,publication);}
     if(!t.closed&&t.committed){
@@ -314,7 +338,9 @@ function treePage(g){
     if(current.kind==="reference")add(view,"p","Target "+current.parents[1],"wrap");
     if(current.kind==="git-change")commitObject(g,current);
     if(current.kind==="task"){add(view,"p",current.reward+" credits");members(add(view,"p","Reviewers: "),current.required);}
-    objectActions(view,g,current);seedActions(view,g,current);
+    if(current.kind==="subsprout")childLink(view,g,current);
+    else objectActions(view,g,current);
+    seedActions(view,g,current);
     if(current.goal)add(view,"pre",current.goal);
     if(current.term)add(view,"pre",current.term);
     if(current.text)add(view,"pre",current.text);
@@ -330,7 +356,7 @@ function treePage(g){
   }
   if(!g.committed||current&&!current.committed)return;
   if(!current)seedForm(g);
-  if(!current||current.kind==="task")taskForm(g,here);
+  if(!current||current.kind==="task"){taskForm(g,here);childForm(view,g,here);}
   const f=form(fold(view,"Add a type or typed term"),"",()=>append(g,{kind:"binding",parents:[here],title:name.value,
     goal:type.value,...(value.value?{term:value.value}:{})}));
   const name=field(f,"Object name"),type=field(f,"Lean type"),value=field(f,"Lean term (optional)");
@@ -354,12 +380,14 @@ function commitObject(g,e){
 function groupPage(g,home=false){
   if(!home){
   button(view,"All sprouts",()=>{groupId=null;moduleId=null;draw();},"link");add(view,"h1",g.name);
+  const parent=g.origin&&ws.groups.find(x=>x.id===g.origin.sprout);
+  if(parent)button(view,"Back to "+parent.name,()=>openOwned(parent,parent.events.find(e=>e.id===g.origin.anchor)),"link");
   const bar=add(view,"div",undefined,"row");add(bar,"span",g.votes+" / "+g.members.length+" members joined","badge");
   button(bar,"Sync group",async()=>{const missing=await api("refresh",{gid:g.id});await refresh();notice(missing.length?missing.length+" members unreachable":"Group synchronized");});
   }
   if(!moduleId&&!home){
     const tabs=add(view,"div",undefined,"section-tabs");
-    for(const [id,label] of [["activity","Activity"],["profile","Profile"],["tree","Object tree"],["tasks","Tasks & bounties"],["points","Points"],["modules","Notes and modules"],["history","History"],["members","Members"]]){
+    for(const [id,label] of [["activity","Activity"],["profile","Profile"],["tree","Object tree"],["children","Sub-sprouts"],["tasks","Tasks & bounties"],["points","Points"],["modules","Notes and modules"],["history","History"],["members","Members"]]){
       const b=button(tabs,label,()=>{capabilitySection=id;draw();});b.setAttribute("aria-pressed",String(capabilitySection===id));}
     if(capabilitySection==="activity"){
       if(g.profile?.description)add(view,"p",g.profile.description);
@@ -374,6 +402,11 @@ function groupPage(g,home=false){
       for(const e of g.events.filter(x=>x.kind==="profile"&&!x.committed)){
         const a=add(view,"article");add(a,"h3",e.title);add(a,"p",e.description);objectActions(a,g,e);
       }
+      return;
+    }
+    if(capabilitySection==="children"){
+      if(g.committed)childForm(view,g,g.id);
+      for(const e of g.events.filter(x=>x.kind==="subsprout"))childLink(view,g,e);
       return;
     }
     if(capabilitySection==="tree"){treePage(g);return;}
@@ -472,15 +505,36 @@ function openOwned(g,e){
   else{capabilitySection="tree";treeGroup=g.id;treePath=[{id:e.id,label:e.title||e.description||e.kind}];}
   draw();
 }
+function peerSettings(){
+  add(view,"h2","Peer servers");
+  const save=async(id,url)=>{await api("save-peer",{id:id.trim(),url:url.trim()});await refresh();};
+  for(const [id,url] of Object.entries(ws.configuredPeers)){
+    const a=add(view,"article");
+    if(id===ws.defaultPeer.id)add(a,"h3","Beans bootstrap");
+    add(a,"code",id);
+    const f=form(a,"",()=>save(id,address.value));
+    const address=field(f,"Server URL","input",url);address.type="url";address.required=true;
+    submit(f,"Save URL");
+    button(a,"Remove peer",async()=>{await api("remove-peer",{id});await refresh();});
+  }
+  if(!Object.keys(ws.configuredPeers).length)add(view,"p","No peer servers configured.");
+  const f=form(view,"Add peer server",()=>save(key.value,url.value));
+  const key=field(f,"Peer fingerprint");key.required=true;key.pattern="[0-9a-f]{64}";
+  const url=field(f,"Peer URL");url.type="url";url.required=true;submit(f,"Add peer");
+  const def=ws.defaultPeer;
+  if(def.id!==ws.identity.id&&ws.configuredPeers[def.id]!==def.url)
+    button(view,"Use default bootstrap",()=>save(def.id,def.url));
+}
 function homePage(){
   add(view,"h1","Home");
   const bar=add(view,"div",undefined,"section-tabs");
-  for(const name of ["Activity","Objects","Requests","Files","Sprouts","Tasks & bounties","Notes and modules","Profile"]){
+  for(const name of ["Activity","Objects","Requests","Files","Sprouts","Tasks & bounties","Notes and modules","Peer servers","Profile"]){
     const b=button(bar,name,()=>{homeSection=name;moduleId=null;draw();});b.setAttribute("aria-pressed",String(homeSection===name));
   }
   const personal=ws.groups.find(g=>g.id===ws.personal);
   if(homeSection==="Tasks & bounties"){taskPage(personal);return;}
   if(homeSection==="Notes and modules"){capabilitySection="modules";groupPage(personal,true);return;}
+  if(homeSection==="Peer servers"){peerSettings();return;}
   if(homeSection==="Profile"){profileEditor();return;}
   let count=0;
   if(homeSection==="Sprouts"){

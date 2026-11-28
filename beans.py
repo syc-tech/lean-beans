@@ -108,12 +108,22 @@ def validate_name(name):
             "use a printable identity name of 1–80 characters")
 
 
+BOOTSTRAP_ID = "229662a1fe33a6a23bb07f50fa471fefa97f8918bb42b50bdb40621ec81df310"
+BOOTSTRAP_URL = "http://bootstrap.leanbeans.dev:7331"
+
+
+def default_peer(db, owner):
+    if owner != BOOTSTRAP_ID and os.environ.get("BEANS_NO_DEFAULT_PEER") != "1":
+        db.execute("INSERT INTO seeds VALUES(?,?,?)",(owner,BOOTSTRAP_ID,BOOTSTRAP_URL))
+
+
 def create(db, name):
     validate_name(name)
     with key_file() as path:
         run_key("-q", "-t", "ed25519", "-N", "", "-C", "", "-f", path)
         pub = public_key(path)
         add_user(db, name, pub, path.read_text())
+        default_peer(db,identity_id(pub))
 
 
 def add_user(db, name, pub, secret):
@@ -148,6 +158,10 @@ def initialize(create_default):
             "objects(hash TEXT PRIMARY KEY,data BLOB)",
         ):
             db.execute("CREATE TABLE IF NOT EXISTS " + ddl)
+        db.execute("CREATE TABLE IF NOT EXISTS peer_migrations(version INTEGER PRIMARY KEY)")
+        if db.execute("INSERT OR IGNORE INTO peer_migrations VALUES(1)").rowcount:
+            for row in db.execute("SELECT id FROM users WHERE NOT EXISTS (SELECT 1 FROM seeds WHERE owner=users.id)"):
+                default_peer(db,row["id"])
         if create_default and not db.execute("SELECT 1 FROM users LIMIT 1").fetchone():
             create(db, "default")
 
@@ -162,8 +176,11 @@ def file_name(value):
 
 def seed_values(uid, url):
     require(isinstance(uid, str) and DIGEST.fullmatch(uid), "invalid identity ID")
+    require(isinstance(url,str) and len(url)<=2048 and url.isascii() and
+            all(32 < ord(ch) < 127 for ch in url) and "\\" not in url, "invalid peer URL")
     parts = urlsplit(url)
-    require(parts.scheme in ("http", "https") and parts.hostname and not parts.username
+    require(parts.scheme in ("http", "https") and parts.hostname and parts.username is None
+            and (parts.port is None or parts.port > 0)
             and parts.path in ("", "/") and not parts.query and not parts.fragment,
             "expected a peer origin such as http://localhost:7331")
     return uid, url.rstrip("/")

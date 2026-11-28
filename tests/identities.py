@@ -10,6 +10,7 @@ from urllib.request import urlopen
 
 EXE = Path(__file__).resolve().parents[1] / ".lake/build/bin/beans"
 ENV = {k: v for k, v in os.environ.items() if k != "BEANS_IDENTITY"}
+ENV["BEANS_NO_DEFAULT_PEER"] = "1"
 
 
 def cli(project, *args, selection="", identity=None, success=True):

@@ -62,6 +62,18 @@ def parents_valid(state, body, gid, *, signing=False, certified_task=False):
                 and len(parents)==1 and committed(state,parents[0]),"invalid Git proposal")
         sprout_git.validate(state,gid,body,signing)
         return
+    if kind == "subsprout":
+        require(set(body) <= fields | {"review","charter","title"} and body.get("review") == "explicit-v1"
+                and len(parents) == 1, "invalid sub-sprout proposal")
+        child = body["charter"]
+        header = child["body"]
+        founder = signer("charter",child)
+        validate_subsprout(state,gid,parents[0],header["name"],header["members"])
+        require(header.get("origin") == {"sprout":gid,"anchor":parents[0]} and
+                header["name"] == body["title"] and "service" not in header and
+                header["members"] == sorted(set(header["members"])) and founder in header["members"] and
+                header["key"] == body.get("key",header["key"]), "invalid child charter")
+        return
     if kind == "profile":
         require(body.get("review")=="explicit-v1" and set(body)<=fields|{"review","title","description"}
                 and parents==[gid] and committed(state,gid),"invalid sprout profile")
@@ -236,6 +248,10 @@ def merge(db, user, gid, incoming, joining=False, approval=None, keep=history.WI
     require(isinstance(members, list) and 1 <= len(members) <= 8 and members == sorted(set(members))
             and all(DIGEST.fullmatch(m) for m in members) and founder in members and user["id"] in members,
             "identity is outside the group roster")
+    if "origin" in charter["body"]:
+        origin = charter["body"]["origin"]
+        require(isinstance(origin,dict) and set(origin)=={"sprout","anchor"} and
+                all(isinstance(i,str) and DIGEST.fullmatch(i) for i in origin.values()),"invalid sub-sprout origin")
     if "service" in charter["body"]:
         require(members == [founder] and charter["body"]["service"] == charter["body"]["name"],
                 "invalid service charter")
@@ -307,11 +323,19 @@ def merge(db, user, gid, incoming, joining=False, approval=None, keep=history.WI
     return state
 
 
-def create(user, name, members):
+def validate_subsprout(state,gid,anchor,name,members):
+    label(name)
+    require(state and (anchor == gid or state["events"].get(anchor,{}).get("body",{}).get("kind") == "task")
+            and committed(state,anchor), "choose an approved sprout or task")
+    require(isinstance(members,list) and set(members) <= set(state["charter"]["body"]["members"]),
+            "choose sub-sprout members from the parent roster")
+
+
+def create(user, name, members, *, origin=None):
     label(name)
     require(isinstance(members, list), "expected member fingerprints")
     charter = sign(user, "charter", name=name, members=sorted(set(members + [user["id"]])),
-                   nonce=secrets.token_hex(16))
+                   nonce=secrets.token_hex(16), **({"origin":origin} if origin else {}))
     gid = hashed(charter)
     with database(True) as db:
         merge(db, user, gid, {"charter": charter, "events": {}, "votes": {}}, joining=True)
@@ -322,6 +346,8 @@ def prepare_event(replica,user,gid,fields):
     # Construct signed author and group fields locally.
     allowed = {"kind", "format", "title", "reference", "module", "text", "parents", "capability", "object", "source", "publish"}
     allowed.update(("description", "goal", "required", "reward", "term", "amounts","uses","ref","commit","base","pack"))
+    if fields.get("kind") == "subsprout":
+        allowed.add("charter")
     if fields.get("kind") == "task":
         fields = dict(fields, env=bounties.checker()[1])
         allowed.add("env")
@@ -407,10 +433,14 @@ def point_ledger(state, tasks):
 def summary(gid, state):
     header = state["charter"]["body"]
     events = [{**event["body"], "author": identity_id(event["body"]["key"]), "id": eid, "committed": committed(state, eid), "votes": len(state["votes"][eid]), "signers": sorted(state["votes"][eid])} for eid, event in state["events"].items()]
+    for event in events:
+        if event["kind"] == "subsprout":
+            event["child"] = hashed(event["charter"])
+            event["invite"] = event["author"] + "/" + event["child"]
     group_tasks = list(tasks(gid,state))
     profile=max((e for e in events if e["kind"]=="profile" and e["committed"]),
                 key=lambda e:(e.get("tick",0),e["id"]),default=None)
-    return {"id": gid, "profile":profile, "retention":history.retention(state), "tasks": group_tasks, "points": point_ledger(state,group_tasks), "service": header.get("service"), "seeding": list(active_seeds(state)), "name": profile["title"] if profile else header["name"], "members": header["members"],
+    return {"id": gid, "origin":header.get("origin"), "profile":profile, "retention":history.retention(state), "tasks": group_tasks, "points": point_ledger(state,group_tasks), "service": header.get("service"), "seeding": list(active_seeds(state)), "name": profile["title"] if profile else header["name"], "members": header["members"],
             "invite": identity_id(header["key"]) + "/" + gid, "committed": committed(state, gid),
             "votes": len(state["votes"][gid]), "events": [{k:v for k,v in e.items() if k!="pack"} for e in events]}
 

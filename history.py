@@ -56,7 +56,7 @@ def projection(state,cut,keep,committed_ids=None):
             children[b["parents"][0]].append(i)
         if b["kind"]=="reference":
             protected.update(b["parents"])
-        if b["kind"] in ("task","binding") and b["parents"][0] in events:
+        if b["kind"] in ("task","binding","subsprout") and b["parents"][0] in events:
             protected.add(b["parents"][0])
         if i in certified and b["kind"] in ("chat","allocation"):
             families[i]=[i]

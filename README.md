@@ -26,6 +26,12 @@ Run `lake exe beans` in a terminal to open the keyboard-driven workspace. Use �
 
 Use `beans` directly when the build's `.lake/build/bin` directory is on your PATH. By default clients use loopback port 7331. They reuse a matching project's running node after checking its signed identity and project path. If the default port is occupied by another project, a client starts its own node on an available port. An explicit `--port` is respected. Quitting a TUI or closing a native window stops a node started by that client. A browser client that starts a node keeps running until Ctrl-C. Invoking Beans with redirected input and no client flag retains the headless behavior.
 
+## Sub-sprouts
+
+Open a sprout’s **Sub-sprouts** tab, or open **Tasks & bounties** and choose **Create sub-sprout** on an approved task. Name the child, select its members from the parent roster, and commit the staged change in the parent. Each parent member reviews the link. Once everyone approves, invited members can open the child or stage membership from the link and commit it in Home.
+
+Each child has its own tasks, notes, approvals, and points. Its parent link records the originating sprout and, when applicable, the task. A child can have sub-sprouts of its own.
+
 ## Five-minute browser demo
 
 From this checkout, run `python3 tests/demo.py --open` on macOS or Linux with Lake, Python 3 and OpenSSH installed. The launcher builds Beans and opens three browser tabs backed by fresh temporary projects on loopback ports. The terminal labels each URL. Omit `--open` to open the URLs yourself. Ctrl-C stops the nodes and removes their disposable identities.
@@ -86,7 +92,7 @@ lake exe beans checkout "seeds/$PEER_ID/path/to/file"
 
 Sync checks the signed inventory against the configured peer identity, verifies each object's SHA-256 digest, then replaces the locally served replica of that peer's publications in one transaction. Checkout writes a new project file and refuses to overwrite an existing one. Re-run publish and sync to distribute changes.
 
-Peers are configured explicitly and synchronization is on demand. The HTTP endpoints are public reads of the server identity's signed inventory (`/inventory`) and advertised object bytes (`/objects/<sha256>`). Two servers can share the same project database and serve different identities on different ports. Network access beyond localhost requires a reachable bind address. The protocol authenticates the inventory signer and file contents. It does not provide encrypted transport or inventory freshness over plain HTTP.
+New accounts start with the public bootstrap peer at `http://bootstrap.leanbeans.dev:7331`. In the web or desktop client, open **Home → Peer servers**. In the terminal, choose **Peer servers** from Home. Add a server by fingerprint and URL, edit an address, remove a peer, or restore the default. Settings apply immediately to the selected account and travel with its identity backup. An empty list stays empty. Removing a configured server still allows ordinary mesh discovery. For an isolated project, set `BEANS_NO_DEFAULT_PEER=1` before first launch. Object synchronization is on demand. The HTTP endpoints are public reads of the server identity's signed inventory (`/inventory`) and advertised object bytes (`/objects/<sha256>`). Two servers can share the same project database and serve different identities on different ports. Network access beyond localhost requires a reachable bind address. The protocol authenticates the inventory signer and file contents. It does not provide encrypted transport or inventory freshness over plain HTTP.
 
 On a public bootstrap host, run `beans serve` with the desired bind and advertise options before `serve`. The signed inventory advertises `mesh-relay-v1`. The process serves indexed object bytes, participates in mesh discovery, and forwards signed mesh queries, including sealed messages addressed to other members. It disables the workspace API, proof endpoints, local mesh handlers and sprout synchronization. Existing replicas are left on disk and are not resumed by this process. To seed an authorized source, the operator configures its fingerprint and runs `beans sync PEER_ID` in the same project under the serving identity. Mirrored bytes are checked against the signed inventory and their hashes. A seed need not join a sprout.
 

@@ -473,7 +473,7 @@ def sync_loop(server, stop):
             print("beans: group sync:", e, file=beans.sys.stderr)
 
 
-DRAFT_OPS = {"create","join","append","approve","publish-profile","compact"}
+DRAFT_OPS = {"subsprout","create","join","append","approve","publish-profile","compact"}
 
 
 def drafts(db,uid,gid):
@@ -506,6 +506,8 @@ def stage(db,user,op,args):
     else:
         state=groups.read(db,user["id"],args["gid"])
         require(state,"unknown sprout")
+        if op=="subsprout":
+            groups.validate_subsprout(state,args["gid"],args["anchor"],args["name"],args["members"])
         if op=="append":
             groups.prepare_event(state,user,args["gid"],args["event"])
         if op=="approve":
@@ -577,6 +579,14 @@ def commit_drafts(server,user,ids,scope):
             if op=="join":
                 _,gid=invitation(args)
                 for part in joins[row["id"]]:groups.merge(db,user,gid,part,joining=True)
+            elif op=="subsprout":
+                state=groups.read(db,uid,gid)
+                anchor=args["anchor"]
+                groups.validate_subsprout(state,gid,anchor,args["name"],args["members"])
+                child=groups.create(user,args["name"],args["members"],origin={"sprout":gid,"anchor":anchor})
+                charter=groups.read(db,uid,child)["charter"]
+                groups.append(user,gid,dict(kind="subsprout",parents=[anchor],title=args["name"],charter=charter))
+                touched.add(child)
             else:
                 result=api(server,op,args)
                 if op=="create":gid=result
@@ -681,6 +691,16 @@ def api(server, op, args):
     if op == "approve":
         groups.approve(user, args["gid"], args["event"])
         return True
+    if op in ("save-peer","remove-peer"):
+        peer=args["id"]
+        require(isinstance(peer,str) and DIGEST.fullmatch(peer),"invalid peer fingerprint")
+        with database(True) as db:
+            if op=="save-peer":
+                require(peer!=uid,"enter another peer's fingerprint")
+                db.execute("INSERT OR REPLACE INTO seeds VALUES(?,?,?)",(uid,*beans.seed_values(peer,args["url"])))
+            else:
+                db.execute("DELETE FROM seeds WHERE owner=? AND id=?",(uid,peer))
+        return True
     if op == "workspace":
         with database(True) as db:
             handlers = [o["body"] for o in proof_rows(db, uid, "handlers")]
@@ -700,6 +720,7 @@ def api(server, op, args):
                 "SELECT json_extract(args,'$.gid'),count(*) FROM drafts WHERE owner=? GROUP BY 1",(uid,))}
             return {"personal":next(g["id"] for g in replicas if g["service"]=="personal"),
                     "stageCounts":counts,"staged":sum(counts.values()),"accounts":accounts,"profile": local_profile(db,uid), "identity": {"id": uid, "name": user["name"]}, "peers": peer_list(server),
+                    "configuredPeers":seeds(db,uid),"defaultPeer":{"id":beans.BOOTSTRAP_ID,"url":beans.BOOTSTRAP_URL},
                     "capabilities": server.capabilities, "handlers": [o["body"] for o in proof_rows(db, uid, "handlers")],
                     "requests": [dict(o["body"], id=digest(pack(o)), owner=user["name"]) for o in proof_rows(db, uid, "open")],
                     "groups": replicas, "objects": beans.files(db, uid)}
