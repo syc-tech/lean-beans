@@ -3,9 +3,10 @@ import functools
 import json
 import secrets
 import bounties
+import history
 from beans import DIGEST, database, digest, identity_id, pack, require, signed, verify_signature
 
-MAX_EVENTS = 128
+MAX_PARENTS = 128
 MAX_BODY = 12000
 
 
@@ -44,12 +45,23 @@ def committed(state, eid):
     return len(state["votes"].get(eid, {})) == len(state["charter"]["body"]["members"])
 
 
-def parents_valid(state, body, gid):
+def parents_valid(state, body, gid, *, signing=False, certified_task=False):
     parents = body["parents"]
-    require(isinstance(parents, list) and 0 < len(parents) <= MAX_EVENTS and
+    require(isinstance(parents, list) and 0 < len(parents) <= MAX_PARENTS and
             len(set(parents)) == len(parents), "invalid DAG parents")
     kind = body["kind"]
     fields = {"parents", "kind", "group", "nonce", "key"}
+    if "serial" in body:
+        require(type(body["serial"]) is int and 0<body["serial"]<2**63 and type(body.get("tick")) is int
+                and body["tick"]>0,"invalid event position")
+        fields.update(("serial","tick"))
+    if kind in ("git-change","git-public"):
+        import sprout_git
+        extra={"ref","commit","base","pack"} if kind=="git-change" else {"commit"}
+        require(body.get("review")=="explicit-v1" and set(body)<=fields|extra|{"review"}
+                and len(parents)==1 and committed(state,parents[0]),"invalid Git proposal")
+        sprout_git.validate(state,gid,body,signing)
+        return
     if kind == "allocation":
         require(body.get("review") == "explicit-v1" and parents == [gid] and committed(state, gid)
                 and set(body) <= fields | {"review", "amounts", "description"}, "invalid point allocation")
@@ -61,13 +73,34 @@ def parents_valid(state, body, gid):
                 "allocations must be positive whole points up to 9007199254740991")
         label(body["description"], 1000)
         return
+    if kind=="reference":
+        require(body.get("review")=="explicit-v1" and set(body)<=fields|{"review","title"}
+                and len(parents)==2 and all(p==gid or p in state["events"] for p in parents)
+                and all(committed(state,p) for p in parents),"invalid reference")
+        label(body["title"])
+        parent,target=parents
+        require(target!=gid and state["events"][target]["body"]["kind"]!="reference" and
+                (parent==gid or state["events"][parent]["body"]["kind"]!="reference"),"invalid reference endpoints")
+        require(bounties.IDENT.fullmatch(body["title"]) and body["title"] not in bounties.RESERVED,"use a Lean variable name")
+        if signing:
+            require(not reaches(state,target,parent),"reference would introduce a cycle")
+            require(not any(e["body"]["parents"][0]==parent and e["body"]["title"]==body["title"]
+                    and e["body"]!=body for e in state["events"].values() if e["body"]["kind"]=="reference"),
+                    "name already exists in this folder")
+        return
+    if kind=="binding":
+        require(body.get("review")=="explicit-v1" and len(parents)==1 and committed(state,parents[0])
+                and set(body)<=fields|{"title","goal","term","review"},"invalid typed object")
+        label(body["title"])
+        bounties.check(body["goal"],body.get("term"))
+        return
     if kind in ("task", "publish-task", "proof"):
         extra = {"task": {"description", "goal", "required", "reward", "env"},
-                 "publish-task": set(), "proof": {"term"}}[kind]
+                 "publish-task": set(), "proof": {"term","uses"}}[kind]
         require(body.get("review") == "explicit-v1" and set(body) <= fields | extra | {"review"}
-                and len(parents) == 1 and committed(state, parents[0]), "invalid task proposal")
+                and len(parents) == 1 and (committed(state, parents[0]) or certified_task), "invalid task proposal")
         if kind == "task":
-            require(parents == [gid], "task must belong to this sprout")
+            require(certified_task or parents == [gid] or state["events"].get(parents[0],{}).get("body",{}).get("kind")=="task", "subtask needs a task parent")
             label(body["description"], 1000)
             label(body["goal"], 2000)
             required = body["required"]
@@ -81,7 +114,8 @@ def parents_valid(state, body, gid):
             require(task.get("kind") == "task", "expected a sprout task")
             if kind == "proof":
                 label(body["term"], 4000)
-                bounties.check(task["goal"], body["term"])
+                definitions,aliases=lean_refs(state,body)
+                bounties.check(task["goal"],body["term"],definitions=definitions,aliases=aliases)
         return
     if kind == "seed":
         require(set(body) <= fields | {"review","object","source","title"} and parents == [gid] and
@@ -131,6 +165,53 @@ def parents_valid(state, body, gid):
     require(all(committed(state, p) for p in parents), "parents need unanimous certificates")
 
 
+def lean_refs(state,proof):
+    definitions={}
+    def aliases_for(b,depth):
+        uses=b.get("uses",[])
+        require(isinstance(uses,list) and len(uses)<=32 and depth<=32,"too many bindings")
+        aliases=[]
+        for rid in uses:
+            ref=state["events"].get(rid,{}).get("body",{})
+            require(ref.get("kind")=="reference" and committed(state,rid) and
+                    ref["parents"][0]==b["parents"][0],"unknown binding in this task")
+            i=ref["parents"][1]
+            target=state["events"][i]["body"]
+            require(target["kind"] in ("task","binding","proof"),"reference has no Lean value")
+            if i not in definitions:
+                deps=aliases_for(target,depth+1) if target["kind"]=="proof" else ()
+                goal=(state["events"][target["parents"][0]]["body"]["goal"]
+                      if target["kind"]=="proof" else target["goal"])
+                definitions[i]=(i,goal,target.get("term"),deps)
+                require(len(definitions)<=128,"too many transitive Lean bindings")
+            aliases.append((ref["title"],i))
+        require(len({name for name,_ in aliases})==len(aliases),"ambiguous binding name")
+        return tuple(aliases)
+    aliases=aliases_for(proof,0)
+    return tuple(definitions.values()),aliases
+
+
+def reaches(state,start,end):
+    edges={}
+    for e in state["events"].values():
+        b=e["body"]
+        if b["kind"]=="reference":
+            p,t=b["parents"]
+            edges.setdefault(p,[]).append(t)
+    for i,e in state["events"].items():
+        if e["body"]["kind"]!="reference":
+            for p in e["body"]["parents"]: edges.setdefault(p,[]).append(i)
+    pending=[start]
+    seen=set()
+    while pending:
+        i=pending.pop()
+        if i==end:return True
+        if i not in seen:
+            seen.add(i)
+            pending.extend(edges.get(i,[]))
+    return False
+
+
 def other_paid_proof(state, body, eid=None):
     if body.get("kind") != "proof":
         return False
@@ -140,7 +221,7 @@ def other_paid_proof(state, body, eid=None):
         and committed(state, key) for key, event in state["events"].items())
 
 
-def merge(db, user, gid, incoming, joining=False, approval=None):
+def merge(db, user, gid, incoming, joining=False, approval=None, keep=history.WINDOW):
     charter = incoming["charter"]
     require(hashed(charter) == gid, "group invitation hash mismatch")
     founder = signer("charter", charter)
@@ -157,7 +238,8 @@ def merge(db, user, gid, incoming, joining=False, approval=None):
     state = state or {"charter": charter, "events": {}, "votes": {}}
     before = pack(state)
     events = incoming["events"]
-    require(len(set(events) | set(state["events"])) <= MAX_EVENTS, "group event limit reached")
+    history.install(state,gid,incoming.get("checkpoint"),db,user)
+    history.accept_veto(state,gid,incoming.get("veto"))
     # Every honest voter persists its own signature and the complete validated event atomically.
     def vote(eid):
         body = state["events"][eid]["body"] if eid != gid else {}
@@ -174,28 +256,46 @@ def merge(db, user, gid, incoming, joining=False, approval=None):
             required = state["events"][body["parents"][0]]["body"]["required"]
             automatic = user["id"] not in required
         if user["id"] not in votes and (automatic or eid == approval):
+            if body.get("kind") in ("reference","git-change"):
+                parents_valid(state,body,gid,signing=user["id"])
             if other_paid_proof(state, body, eid):
                 require(eid != approval, "another proof has already earned this bounty")
                 return
             votes[user["id"]] = sign(user, namespace, group=gid, event=eid)
     vote(gid)
-    pending = dict(events)
+    cp=history.body(state)
+    live=set(cp.get("live",[]))
+    pending={i:e for i,e in events.items() if not cp or i in live or
+             e["body"].get("serial",0)>cp["cut"].get(history.author(e),0)}
     while pending:
         count = len(pending)
         for eid, event in list(pending.items()):
             if eid not in state["events"]:
+                if eid in live and any(p in pending for p in event["body"]["parents"]+event["body"].get("uses",[])):
+                    continue
                 require(hashed(event) == eid and signer("event", event) in members, "invalid group event")
                 body = event["body"]
                 require(body["group"] == gid, "event is from another group")
                 require(isinstance(body["parents"], list) and all(isinstance(p, str) and DIGEST.fullmatch(p) for p in body["parents"]), "invalid parent IDs")
-                if any(not committed(state, p) for p in body["parents"]):
+                if eid not in live and any(not committed(state, p) for p in body["parents"]+body.get("uses",[])):
                     continue
-                parents_valid(state, body, gid)
+                if eid not in live:
+                    parents_valid(state, body, gid)
                 state["events"][eid] = event
             vote(eid)
             del pending[eid]
         require(len(pending) < count, "missing certified parents or cyclic events")
+    if incoming.get("candidate"):
+        history.ratify(state,gid,user,incoming["candidate"])
+    history.candidate(state,gid,user,keep)
+    history.ratify(state,gid,user,explicit=keep==0 or (state.get("candidate") and
+                   approval==hashed(state["candidate"]["proposal"])))
+    candidate=state.get("candidate")
+    if candidate and len(candidate["votes"])==len(members):
+        history.install(state,gid,candidate,db,user)
     if pack(state) != before:
+        import sprout_git
+        sprout_git.advertise(db,user["id"],gid,state)
         reconcile_seeds(db, user["id"], gid, state)
         db.execute("INSERT OR REPLACE INTO replicas VALUES(?,?,?)", (user["id"], gid, pack(state).decode()))
     return state
@@ -218,14 +318,16 @@ def append(user, gid, fields):
         require(replica, "unknown group")
         # Construct signed author and group fields locally.
         allowed = {"kind", "format", "title", "reference", "module", "text", "parents", "capability", "object", "source", "publish"}
-        allowed.update(("description", "goal", "required", "reward", "term", "amounts"))
+        allowed.update(("description", "goal", "required", "reward", "term", "amounts","uses","ref","commit","base","pack"))
         if fields.get("kind") == "task":
             fields = dict(fields, env=bounties.checker()[1])
             allowed.add("env")
         require(set(fields) <= allowed, "unexpected event fields")
         if fields["kind"] != "chat":
             fields = dict(fields, review="explicit-v1")
-        parents_valid(replica, fields, gid)
+        history.can_extend(replica,user["id"],fields["parents"]+fields.get("uses",[]))
+        fields=dict(fields,**history.position(replica,user))
+        parents_valid(replica, fields, gid,signing=user["id"])
         require(not other_paid_proof(replica, fields), "this bounty is already paid")
         event = sign(user, "event", group=gid, nonce=secrets.token_hex(16), **fields)
         eid = hashed(event)
@@ -236,6 +338,9 @@ def append(user, gid, fields):
 def approve(user, gid, eid):
     with database(True) as db:
         state = read(db, user["id"], gid)
+        if state and state.get("candidate") and eid==hashed(state["candidate"]["proposal"]):
+            merge(db,user,gid,{"charter":state["charter"],"events":{},"votes":{}},approval=eid)
+            return
         require(state and eid in state["events"], "unknown proposal")
         event = state["events"][eid]
         require(event["body"]["kind"] != "chat", "chat signatures are automatic")
@@ -264,6 +369,7 @@ def tasks(gid, state):
 
 def point_ledger(state, tasks):
     balances = dict.fromkeys(state["charter"]["body"]["members"], 0)
+    balances.update(history.body(state).get("credit",{}))
     entries = []
     for task in tasks:
         if task["closed"] and task["reward"]:
@@ -291,9 +397,9 @@ def summary(gid, state):
     header = state["charter"]["body"]
     events = [{**event["body"], "author": identity_id(event["body"]["key"]), "id": eid, "committed": committed(state, eid), "votes": len(state["votes"][eid]), "signers": sorted(state["votes"][eid])} for eid, event in state["events"].items()]
     group_tasks = list(tasks(gid,state))
-    return {"id": gid, "tasks": group_tasks, "points": point_ledger(state,group_tasks), "service": header.get("service"), "seeding": list(active_seeds(state)), "name": header["name"], "members": header["members"],
+    return {"id": gid, "retention":history.retention(state), "tasks": group_tasks, "points": point_ledger(state,group_tasks), "service": header.get("service"), "seeding": list(active_seeds(state)), "name": header["name"], "members": header["members"],
             "invite": identity_id(header["key"]) + "/" + gid, "committed": committed(state, gid),
-            "votes": len(state["votes"][gid]), "events": events}
+            "votes": len(state["votes"][gid]), "events": [{k:v for k,v in e.items() if k!="pack"} for e in events]}
 
 
 def active_seeds(state):

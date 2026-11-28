@@ -155,7 +155,7 @@ class Terminal:
         while True:
             ws=self.call("workspace")
             g=next(g for g in ws["groups"] if g["id"]==gid)
-            choice=self.menu(g["name"],["Notes and modules","Approvals","Seeding","Members and invitation","Sync","Tasks & bounties","Points"])
+            choice=self.menu(g["name"],["Notes and modules","Approvals","Seeding","Members and invitation","Sync","Tasks & bounties","Points","History","Object tree","Git repository"])
             if choice is None:
                 return
             try:
@@ -166,12 +166,21 @@ class Terminal:
                     e=items[self.choose("Pending approvals",[e.get("title",e["kind"])+" · "+e["id"][:12] for e in items])]
                     others=", ".join(self.person(k) for k in g["members"] if k not in e["signers"])
                     self.view("Review proposal","From "+self.person(e["author"])+"\nAwaiting signatures from "+others+"\n\n"+json.dumps(e,indent=2,ensure_ascii=False))
+                    if self.choose("Inspect Git diff?",["Continue","Show diff"])==1:
+                        patch=self.call("git-diff",gid=gid,event=e["id"])
+                        self.view(patch["commit"],patch["diff"])
                     if self.choose("Sign this exact proposal?",["Leave pending","Approve and sign"])==1:
                         self.call("approve",gid=gid,event=e["id"])
                 elif choice==2:
                     self.seeds(g,ws)
                 elif choice==3:
                     self.view("Members and invitation",g["invite"]+"\n\n"+"\n".join(g["members"]))
+                elif choice==8:
+                    self.object_tree(g,ws)
+                elif choice==9:
+                    self.repository(g)
+                elif choice==7:
+                    self.history(g)
                 elif choice==6:
                     self.points(g)
                 elif choice==5:
@@ -180,6 +189,66 @@ class Terminal:
                     self.view("Sync complete","Unreachable members: "+str(self.call("refresh",gid=gid)))
             except Back:
                 continue
+
+    def repository(self,g):
+        changes=[e for e in g["events"] if e["kind"]=="git-change"]
+        self.view("Git remote","bean://"+g["id"]+"\nPush to refs/heads/proposals/<name> for review.")
+        if changes:
+            e=changes[self.choose("Commits",[e["ref"]+" · "+e["commit"][:12] for e in changes])]
+            self.view(e["commit"],self.call("git-diff",gid=g["id"],event=e["id"])["diff"])
+            if e["committed"] and self.choose("Publish this commit and its full Git ancestry?",
+                                               ["Back","Propose public access"])==1:
+                self.call("append",gid=g["id"],event=dict(kind="git-public",parents=[e["id"]],commit=e["commit"]))
+
+    def object_tree(self,g,ws):
+        events={e["id"]:e for e in g["events"] if e["committed"]}
+        path=[(g["id"],g["name"])]
+        while path:
+            here=path[-1][0]
+            entries=[]
+            for i,e in events.items():
+                if e["kind"]=="reference" and e["parents"][0]==here:
+                    entries.append((e["parents"][1],e["title"]+" → "+e["parents"][1][:12]))
+                elif e["kind"]!="reference" and (here in e["parents"] or here==e.get("module")):
+                    entries.append((i,e.get("title") or e.get("description") or e["kind"]+" · "+i[:12]))
+            actions=["View object","Add named reference","Add typed object"]
+            if here==g["id"] or events[here]["kind"]=="task":actions.append("Create subtask")
+            idx=self.menu(" / ".join(label for _,label in path),actions+[label for _,label in entries])
+            if idx is None:
+                path.pop()
+            elif idx>=len(actions):
+                path.append(entries[idx-len(actions)])
+            elif idx==0:
+                self.view("Object",json.dumps(events.get(here,{"id":here}),indent=2,ensure_ascii=False))
+            else:
+                if idx==1:
+                    choices=[e for e in events.values() if e["kind"]!="reference" and e["id"]!=here]
+                    e=choices[self.choose("Reference target",[e.get("title") or e.get("description") or e["id"][:12] for e in choices])]
+                    change=dict(kind="reference",parents=[here,e["id"]],title=self.input("Variable name"))
+                elif idx==2:
+                    change=dict(kind="binding",parents=[here],title=self.input("Name"),goal=self.input("Lean type"))
+                    if self.choose("Value",["Type only","Provide term"]):change["term"]=self.input("Lean term")
+                else:
+                    change=dict(kind="task",parents=[here],description=self.input("Description"),
+                                goal=self.input("Lean goal"),reward=int(self.input("Reward (0 for a task)")),
+                                required=[ws["identity"]["id"]])
+                self.call("append",gid=g["id"],event=change)
+                return
+
+    def history(self,g):
+        r=g["retention"]
+        self.view("Retained history",f"{r['active']} active, {r['discharged']} discharged.\nCheckpoint {r['generation']}: {r['checkpoint']}")
+        options=["Stop private cache" if g["cache_enabled"] else "Keep private cache"]
+        if r["pending"]:
+            options.append("Approve checkpoint")
+        elif g["invite"].startswith(self.call("workspace")["identity"]["id"]+"/"):
+            options.append("Discharge eligible history now")
+        if self.choose("Retention",options)==0:
+            self.call("history-settings",gid=g["id"],enabled=not g["cache_enabled"])
+        elif r["pending"]:
+            self.call("approve",gid=g["id"],event=r["pending"]["id"])
+        else:
+            self.call("compact",gid=g["id"])
 
     def person(self,key):
         name=self.names.get(key)
@@ -254,7 +323,9 @@ class Terminal:
             action=options[self.choose(task["description"],options)]
             event=dict(parents=[task["id"]],kind="publish-task")
             if action=="Submit proof":
-                event.update(kind="proof",term=self.input("Lean term"))
+                refs=[e for e in g["events"] if e["kind"]=="reference" and e["committed"] and e["parents"][0]==task["id"]]
+                uses=[e["id"] for e in refs if self.choose("Bind "+e["title"]+"?",["Skip","Use"])]
+                event.update(kind="proof",term=self.input("Lean term"),uses=uses)
         self.call("append",gid=g["id"],event=event)
 
     def seeds(self,g,ws):
@@ -285,7 +356,7 @@ class Terminal:
             if m["format"]=="package":
                 self.view(m["title"],m["reference"])
                 return
-            items=[e for e in g["events"] if e.get("module")==m["id"] and e["committed"]]
+            items=[e for e in g["events"] if e.get("module")==m["id"] and e["kind"]==m["format"] and e["committed"]]
             choice=self.choose(m["title"],["Write "+("message" if m["format"]=="chat" else "revision")]+[e["text"][:80] for e in items])
             if choice:
                 self.view(m["title"],items[choice-1]["text"])

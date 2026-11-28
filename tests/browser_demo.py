@@ -64,6 +64,15 @@ def test_demo():
         expect(row.get_by_role("cell",name="10",exact=True)).to_be_visible()
         expect(row.get_by_role("cell",name="100.00%",exact=True)).to_be_visible()
         search(observer,False)
+        click(issuer,"Object tree")
+        click(issuer,BOUNTY)
+        expect(issuer.get_by_role("heading",name=BOUNTY)).to_be_visible()
+        issuer.get_by_role("button",name=TERM+" · ",exact=False).click()
+        expect(issuer.get_by_text(TERM,exact=True).last).to_be_visible()
+        click(issuer,"Git")
+        expect(issuer.get_by_text("bean://",exact=False).first).to_be_visible()
+        click(issuer,"History")
+        expect(issuer.get_by_text("Save a private copy")).to_be_visible()
         browser.close()
 
 

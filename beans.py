@@ -117,6 +117,8 @@ def initialize(create_default):
             "users(id TEXT PRIMARY KEY,name TEXT UNIQUE,pub TEXT,secret TEXT)",
             "seeds(owner TEXT,id TEXT,url TEXT,PRIMARY KEY(owner,id))",
             "files(owner TEXT,path TEXT,hash TEXT,PRIMARY KEY(owner,path))",
+            "history_settings(owner TEXT,gid TEXT,PRIMARY KEY(owner,gid))",
+            "history_cache(owner TEXT,gid TEXT,id TEXT,generation INTEGER,data BLOB,PRIMARY KEY(owner,gid,id))",
             "replicas(owner TEXT,gid TEXT,state TEXT,PRIMARY KEY(owner,gid))",
             "proof_private(owner TEXT,kind TEXT,id TEXT,data TEXT,PRIMARY KEY(owner,kind,id))",
             "objects(hash TEXT PRIMARY KEY,data BLOB)",
@@ -415,6 +417,10 @@ def serve_git(url):
     require(ROOT is not None and (ROOT / ".beans/store.sqlite3").is_file(),
             "no Beans project found; set BEANS_PROJECT to the consuming project")
     STATE = ROOT / ".beans"
+    if url.startswith("bean://"):
+        initialize(False)
+        import sprout_git
+        return sprout_git.serve(url[len("bean://"):])
     for line in sys.stdin.buffer:
         command = line.rstrip(b"\r\n")
         if command == b"capabilities":
@@ -557,6 +563,9 @@ def export_user(db, user, target):
               "secret": user["secret"], "seeds": seeds(db, user["id"]),
               "files": index, "objects": objects}
     backup["groups"] = [json.loads(r[0]) for r in db.execute("SELECT state FROM replicas WHERE owner=?", (user["id"],))]
+    backup["history_settings"]=[r[0] for r in db.execute("SELECT gid FROM history_settings WHERE owner=?",(user["id"],))]
+    backup["history_cache"]=[[gid,i,n,json.loads(raw)] for gid,i,n,raw in db.execute(
+        "SELECT gid,id,generation,data FROM history_cache WHERE owner=?",(user["id"],))]
     backup["proof_records"] = [list(r) for r in db.execute(
         "SELECT kind,id,data FROM proof_private WHERE owner=? AND kind='response'", (user["id"],))]
     with open(target, "xb") as out:
@@ -579,6 +588,20 @@ def import_user(db, target, name):
     restored = db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
     for state in b.get("groups", []):
         groups.merge(db, restored, groups.hashed(state["charter"]), state, joining=True)
+    for gid in b.get("history_settings",[]):
+        require(groups.read(db,uid,gid),"unknown cached group")
+        db.execute("INSERT OR IGNORE INTO history_settings VALUES(?,?)",(uid,gid))
+    for gid,i,n,entry in b.get("history_cache",[]):
+        state=groups.read(db,uid,gid)
+        event=entry["event"]
+        require(state and type(n) is int and 0<n<=groups.history.generation(state) and
+                groups.hashed(event)==i and event["body"]["group"]==gid and
+                groups.signer("event",event) in state["charter"]["body"]["members"],"invalid history cache")
+        ns="approval" if event["body"].get("review")=="explicit-v1" else "vote"
+        for voter,v in entry["votes"].items():
+            require(voter in state["charter"]["body"]["members"] and groups.signer(ns,v)==voter and
+                    v["body"]["group"]==gid and v["body"]["event"]==i,"invalid cached signature")
+        db.execute("INSERT INTO history_cache VALUES(?,?,?,?,?)",(uid,gid,i,n,pack(entry)))
     for kind, rid, data in b.get("proof_records", []):
         require(kind == "response" and digest(pack(json.loads(data))) == rid, "invalid saved response")
         db.execute("INSERT INTO proof_private VALUES(?,?,?,?)", (uid, kind, rid, data))
@@ -668,6 +691,8 @@ def main():
             print(f"Beans listening on {a.bind}:{server.server_port}", flush=True)
             server.mesh = Mesh()
             import node_ui
+            server.box_keys = node_ui.replication.box(0)
+            require(len(server.box_keys)==64,"packaged encryption unavailable")
             server.seen = {}
             server.seen_lock = threading.Lock()
             server.relay_slots = threading.BoundedSemaphore(12)
@@ -719,7 +744,7 @@ def main():
                 os.replace(out.name, path)
             elif a.cmd == "publish":
                 path = file_name(a.path)
-                require(path != "profiles/current.json" and not path.startswith(("seeds/", "releases/", "proofs/", "note-index/", "cap-seeds/")), "reserved storage path")
+                require(path != "profiles/current.json" and not path.startswith(("seeds/", "releases/", "proofs/", "note-index/", "cap-seeds/", "sprout-git/")), "reserved storage path")
                 src = ROOT / path
                 require(src.resolve() == src and src.is_file(), "expected a local regular file")
                 with src.open("rb") as inp:

@@ -131,6 +131,13 @@ function reviewPage(group){
     if(e.publish)add(a,"p","This revision will be published to peers.");
     if(e.kind==="unseed")add(a,"p","Stop seeding "+short(e.parents[0]));
     if(e.reference)add(a,"p",e.reference);if(e.text!==undefined)markdown(a,e.text);
+    if(e.kind==="git-public")add(a,"p","Approving publishes this commit and its complete reachable Git history to anyone who knows the sprout ID.");
+    if(e.kind==="git-change")add(a,"p",e.ref+" → main · "+e.commit,"wrap");
+    const diff=fold(a,"Review Git diff");
+    diff.ontoggle=async()=>{if(diff.open && !diff.querySelector("pre")){
+      try{const result=await api("git-diff",{gid:g.id,event:e.id});add(diff,"pre",result.commit+"\n"+result.diff);}
+      catch(error){notice(error.message);}
+    }};
     const details=fold(a,"Review signed proposal");add(details,"pre",JSON.stringify(e,null,2));
     button(a,"Approve and sign",async()=>{await api("approve",{gid:g.id,event:e.id});await refresh();notice("Approval recorded. The node will replicate your signature.");},"primary");
   }
@@ -182,10 +189,9 @@ function seedPolicy(g){
   submit(f,"Propose and sign");
 }
 let capabilitySection="modules";
-function taskPage(g){
-  add(view,"h2","Tasks & bounties");
+function taskForm(g,parent){
   if(g.committed){
-    const f=form(fold(view,"Create task or bounty"),"",()=>append(g,{kind:"task",parents:[g.id],
+    const f=form(fold(view,parent===g.id?"Create task or bounty":"Create subtask"),"",()=>append(g,{kind:"task",parents:[parent],
       description:desc.value,goal:goal.value,reward:Number(reward.value),required:checks.filter(x=>x.checked).map(x=>x.value)}));
     const desc=field(f,"Description","textarea");desc.required=true;
     const goal=field(f,"Lean goal","input","Unit");goal.required=true;
@@ -195,6 +201,9 @@ function taskPage(g){
       c.type="checkbox";c.value=id;c.checked=id===ws.identity.id;member(l,id);return c;});
     submit(f,"Propose task");
   }
+}
+function taskPage(g){
+  add(view,"h2","Tasks & bounties");taskForm(g,g.id);
   for(const t of g.tasks){
     const a=add(view,"article");add(a,"h3",t.description);
     add(a,"p",(t.closed?"Completed":t.committed?"Open":"Awaiting task approval")+" · "+t.reward+" credits · "+
@@ -205,7 +214,10 @@ function taskPage(g){
     if(publication&&!t.publication)waiting(a,g,publication,"approve publication");
     if(!t.closed&&t.committed){
       if(!t.publishing)button(a,"Propose mesh publication",()=>append(g,{kind:"publish-task",parents:[t.id]}));
-      const f=form(fold(a,"Submit a proof"),"",()=>append(g,{kind:"proof",parents:[t.id],term:term.value}));
+      const refs=g.events.filter(e=>e.kind==="reference"&&e.parents[0]===t.id&&e.committed &&
+        g.events.some(target=>target.id===e.parents[1]&&["proof","binding","task"].includes(target.kind)));
+      const f=form(fold(a,"Submit a proof"),"",()=>append(g,{kind:"proof",parents:[t.id],term:term.value,uses:checks.filter(c=>c.checked).map(c=>c.value)}));
+      const checks=refs.map(ref=>{const l=add(f,"label",ref.title,"check");const c=add(l,"input");c.type="checkbox";c.value=ref.id;return c;});
       const term=field(f,"Lean term","textarea");term.required=true;submit(f,"Check and sign submission");
     }
     const payout=g.points.entries.find(entry=>entry.kind==="bounty"&&entry.id===t.id);
@@ -264,6 +276,82 @@ function pointsPage(g){
     if(!e.signers.includes(ws.identity.id))button(a,"Approve allocation",async()=>{await api("approve",{gid:g.id,event:e.id});await refresh();});
   }
 }
+function historyPage(g){
+  const r=g.retention;
+  add(view,"h2","Retained history");
+  add(view,"p",r.active+" active events · "+r.discharged+" discharged · checkpoint "+r.generation);
+  add(view,"p","Checkpoint "+r.checkpoint,"meta wrap");
+  button(view,"Save a private copy",async()=>{
+    const cache=await api("history-cache",{gid:g.id});
+    const data=Uint8Array.from(atob(cache.data),c=>c.charCodeAt(0));
+    const url=URL.createObjectURL(new Blob([data],{type:"application/json"}));
+    const link=document.createElement("a");link.href=url;link.download="beans-history-"+cache.checksum+".json";
+    link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  });
+  add(view,"p","Each member signs the checkpoint. Active work and linked objects stay available. Delivered chat and completed work share a rolling window of 300 historical events.");
+  button(view,g.cache_enabled?"Stop caching discharged content":"Keep a private cache of discharged content",async()=>{
+    await api("history-settings",{gid:g.id,enabled:!g.cache_enabled});await refresh();
+  });
+  if(r.pending){
+    const proposal=r.pending;add(view,"p","Proposed checkpoint · keep "+proposal.keep+" recent historical events · "+proposal.signers.length+"/"+g.members.length+" signatures");
+    if(!proposal.signers.includes(ws.identity.id))button(view,"Approve checkpoint",async()=>{await api("approve",{gid:g.id,event:proposal.id});await refresh();});
+  }
+  if(!r.pending&&g.invite.startsWith(ws.identity.id+"/"))button(view,"Discharge eligible history now",async()=>{
+    await api("compact",{gid:g.id});await refresh();notice("Checkpoint requested. Members verify it during synchronization.");
+  });
+}
+let treeGroup=null, treePath=[];
+function treePage(g){
+  if(treeGroup!==g.id){treeGroup=g.id;treePath=[];}
+  const events=new Map(g.events.map(e=>[e.id,e]));
+  treePath=treePath.filter(x=>events.has(x.id));
+  const here=treePath.at(-1)?.id||g.id, current=events.get(here);
+  const title=e=>e.title||e.description||((e.kind==="proof"?e.term:e.kind)+" · "+short(e.id));
+  const crumbs=add(view,"div",undefined,"section-tabs");
+  button(crumbs,g.name,()=>{treePath=[];draw();});
+  treePath.forEach((x,i)=>button(crumbs,x.label,()=>{treePath=treePath.slice(0,i+1);draw();}));
+  if(current){
+    add(view,"h2",title(current));add(view,"code",current.id);
+    if(current.goal)add(view,"pre",current.goal);
+    if(current.term)add(view,"pre",current.term);
+    if(current.text)add(view,"pre",current.text);
+  }
+  for(const e of g.events.filter(e=>e.committed)){
+    if(e.kind==="reference"){
+      if(e.parents[0]!==here)continue;
+      const target=events.get(e.parents[1]);if(!target)continue;
+      button(view,e.title+" → "+title(target),()=>{treePath.push({id:target.id,label:e.title});draw();},"link");
+    }else if(e.parents.includes(here) || (e.module===here && !e.parents.includes(here))){
+      button(view,title(e),()=>{treePath.push({id:e.id,label:title(e)});draw();},"link");
+    }
+  }
+  if(!g.committed)return;
+  if(!current||current.kind==="task")taskForm(g,here);
+  const f=form(fold(view,"Add a type or typed term"),"",()=>append(g,{kind:"binding",parents:[here],title:name.value,
+    goal:type.value,...(value.value?{term:value.value}:{})}));
+  const name=field(f,"Object name"),type=field(f,"Lean type"),value=field(f,"Lean term (optional)");
+  name.required=type.required=true;submit(f,"Propose object");
+  const link=form(fold(view,"Add named reference"),"",()=>append(g,{kind:"reference",parents:[here,target.value],title:alias.value}));
+  const alias=field(link,"Variable name");alias.required=true;
+  const target=field(link,"Existing object","select");
+  for(const e of g.events.filter(e=>e.committed&&e.kind!=="reference"&&e.id!==here))add(target,"option",title(e)+" · "+short(e.id)).value=e.id;
+  submit(link,"Propose reference");
+}
+function repositoryPage(g){
+  add(view,"h2","Git repository");add(view,"code","bean://"+g.id);
+  add(view,"p","Push a new proposals branch to request review. Unanimous approval advances main.");
+  add(view,"pre","git clone bean://"+g.id+" sprout\n"+"git push origin HEAD:refs/heads/proposals/my-change");
+  for(const e of g.events.filter(e=>e.kind==="git-change")){
+    const a=add(view,"article");add(a,"h3",e.ref);add(a,"p",e.commit,"wrap");add(a,"p",status(g,e));
+    button(a,"View commit diff",async()=>{const result=await api("git-diff",{gid:g.id,event:e.id});add(a,"pre",result.diff);});
+    const publication=g.events.find(x=>x.kind==="git-public"&&x.parents[0]===e.id);
+    if(publication)add(a,"p",publication.committed?"Public commit":"Publication awaiting approval");
+    else if(e.committed){
+      const d=fold(a,"Publish this commit");add(d,"p","Anyone with the sprout ID can fetch all files and ancestors reachable from this commit.");
+      button(d,"Propose public access",()=>append(g,{kind:"git-public",commit:e.commit,parents:[e.id]}));
+    }
+  }
+}
 function groupPage(g){
   button(view,"All sprouts",()=>{groupId=null;moduleId=null;draw();},"link");add(view,"h1",g.name);
   const bar=add(view,"div",undefined,"row");add(bar,"span",g.votes+" / "+g.members.length+" members joined","badge");
@@ -271,8 +359,11 @@ function groupPage(g){
   if(!moduleId){
     const tabs=add(view,"div",undefined,"section-tabs");
     const pending=pendingReviews(ws).filter(r=>r.g.id===g.id).length;
-    for(const [id,label] of [["tasks","Tasks & bounties"],["points","Points"],["modules","Notes and modules"],["seeds","Seeding"],["reviews","Approvals"+(pending?" ("+pending+")":"")],["members","Members"]]){
+    for(const [id,label] of [["tree","Object tree"],["repo","Git"],["tasks","Tasks & bounties"],["points","Points"],["modules","Notes and modules"],["seeds","Seeding"],["history","History"],["reviews","Approvals"+(pending?" ("+pending+")":"")],["members","Members"]]){
       const b=button(tabs,label,()=>{capabilitySection=id;draw();});b.setAttribute("aria-pressed",String(capabilitySection===id));}
+    if(capabilitySection==="repo"){repositoryPage(g);return;}
+    if(capabilitySection==="tree"){treePage(g);return;}
+    if(capabilitySection==="history"){historyPage(g);return;}
     if(capabilitySection==="points"){pointsPage(g);return;}
     if(capabilitySection==="tasks"){taskPage(g);return;}
     if(capabilitySection==="members"){
@@ -302,7 +393,7 @@ function groupPage(g){
   const m=mods.find(x=>x.id===moduleId);if(!m)return;button(view,"All modules",()=>{moduleId=null;draw();},"link");add(view,"h2",m.title);
   if(!m.committed){add(view,"p",status(g,m),"badge");return;}
   if(m.format==="package"){add(view,"pre",m.reference);return;}
-  const items=g.events.filter(x=>x.module===m.id);
+  const items=g.events.filter(x=>x.module===m.id && x.kind===m.format);
   const byId=new Map(items.map(x=>[x.id,x]));const depths=new Map();
   function depth(x){if(!depths.has(x.id))depths.set(x.id,1+Math.max(0,...x.parents.filter(p=>byId.has(p)).map(p=>depth(byId.get(p)))));return depths.get(x.id);}
   items.sort((a,b)=>depth(a)-depth(b)||a.id.localeCompare(b.id));

@@ -14,6 +14,9 @@ from urllib.request import Request
 import beans
 import bounties
 import groups
+import sprout_git
+import replication
+import history
 from beans import (CAPS, DIGEST, PEER_ERRORS, NoRedirect, ProxyHandler, build_opener, database, digest,
                    identity_id, pack, require, seeds, signed, verify_signature)
 
@@ -259,7 +262,7 @@ def verified_task(cert):
         require(body["group"] == gid and body["kind"] == kind and groups.signer("event",event) in members,
                 "invalid published task")
         verify_votes(eid,"approval")
-        groups.parents_valid(state,body,gid)
+        groups.parents_valid(state,body,gid,certified_task=kind=="task")
         state["events"][eid] = event
     return next(groups.tasks(gid,state))
 
@@ -321,16 +324,17 @@ def route(server, envelope, trail, hops):
                     certificate = publication_certificate(state, eid)
             require(row, "note changed or unavailable")
             result = {"chunk": base64.b64encode(row[0] or b"").decode(), "certificate": certificate}
-    elif body["kind"] == "replica":
-        require(isinstance(dest, str) and DIGEST.fullmatch(dest), "invalid destination")
-        result = None
-        if uid == dest:
-            with database(True) as db:
-                state = groups.read(db, uid, args["gid"])
-                require(state and origin in state["charter"]["body"]["members"], "group unavailable")
-                if args.get("state") is not None:
-                    state = groups.merge(db, user, args["gid"], args["state"])
-                result = state
+    elif body["kind"]=="public-git":
+        gid=args["gid"]
+        require(DIGEST.fullmatch(gid),"invalid sprout")
+        with database() as db:
+            result=sprout_git.cached_offer(db,uid,gid)
+    elif body["kind"] in ("replica-key","sealed-replica"):
+        require(isinstance(dest,str) and DIGEST.fullmatch(dest),"invalid replica destination")
+        result=None
+        if uid==dest:
+            result=({"box":server.box_keys[:32].hex()} if body["kind"]=="replica-key" else
+                    replication.receive(server,user,origin,args["box"]))
     else:
         raise ValueError("unknown mesh request")
     answers = []
@@ -428,12 +432,12 @@ def synchronize(server, user, gid):
     for member in state["charter"]["body"]["members"]:
         if member == user["id"]:
             continue
-        answer, _ = query(server, user, "replica", {"gid": gid, "state": state}, member)
-        if member not in answer:
-            incomplete.append(member)
-            continue
-        with database(True) as db:
-            state = groups.merge(db, user, gid, answer[member])
+        try:
+            if replication.exchange(server,user,gid,member,query):
+                continue
+        except PEER_ERRORS:
+            pass
+        incomplete.append(member)
     fetch_group_seeds(server, user, gid)
     return incomplete
 
@@ -494,6 +498,8 @@ def api(server, op, args):
                 groups.service_group(db, user, service)
             replicas = [groups.summary(gid, json.loads(raw)) for gid, raw in
                         db.execute("SELECT gid,state FROM replicas WHERE owner=?", (uid,))]
+            for g in replicas:
+                g["cache_enabled"]=bool(db.execute("SELECT 1 FROM history_settings WHERE owner=? AND gid=?",(uid,g["id"])).fetchone())
             return {"profile": local_profile(db,uid), "identity": {"id": uid, "name": user["name"]}, "peers": peer_list(server),
                     "capabilities": CAPS, "handlers": [o["body"] for o in proof_rows(db, uid, "handlers")],
                     "requests": [dict(o["body"], id=digest(pack(o)), owner=user["name"]) for o in proof_rows(db, uid, "open")],
@@ -528,13 +534,54 @@ def api(server, op, args):
     if op == "join":
         founder, gid = args["invite"].strip().split("/")
         require(DIGEST.fullmatch(gid) and DIGEST.fullmatch(founder), "invalid invitation")
-        answers, _ = query(server, user, "replica", {"gid": gid}, founder)
-        require(founder in answers, "founder unreachable or identity outside roster")
-        require(groups.signer("charter", answers[founder]["charter"]) == founder, "invalid founder")
-        with database(True) as db:
-            groups.merge(db, user, gid, answers[founder], joining=True)
+        require(replication.exchange(server,user,gid,founder,query,joining=True),"founder unavailable")
         synchronize(server, user, gid)
         return gid
+    if op=="public-git":
+        gid=args["gid"]
+        answers,_=query(server,user,"public-git",{"gid":gid})
+        offers=[]
+        for offer in answers.values():
+            try:
+                offers.append(sprout_git.verify_offer(gid,offer))
+            except PEER_ERRORS:
+                continue
+        require(offers,"no publicly approved Git commit found")
+        return max(offers,key=lambda e:e[0])[1]
+    if op=="git-diff":
+        gid=args["gid"]
+        with database() as db:
+            state=groups.read(db,uid,gid)
+        require(state and args["event"] in state["events"],"unknown Git proposal")
+        eid=args["event"]
+        b=state["events"][eid]["body"]
+        if b["kind"]=="git-change":
+            return {"commit":b["commit"],"diff":sprout_git.inspect_pack(b["base"],b["commit"],b["pack"],b["parents"]==[gid])}
+        import tempfile
+        with tempfile.TemporaryDirectory() as repo:
+            sprout_git.make_bare(repo)
+            tip=sprout_git.projection(repo,gid,state)[eid]
+            patch=sprout_git.preview(sprout_git.cmd(repo,"diff","--no-ext-diff",tip+"^",tip))
+            return {"commit":tip,"diff":patch}
+    if op in ("compact","history-settings","history-cache"):
+        gid=args["gid"]
+        with database(op!="history-cache") as db:
+            state=groups.read(db,uid,gid)
+            require(state,"unknown sprout")
+            if op=="compact":
+                require(groups.signer("charter",state["charter"])==uid,"the founder coordinates checkpoints")
+                groups.merge(db,user,gid,{"charter":state["charter"],"events":{},"votes":{}},keep=0)
+                return True
+            if op=="history-settings":
+                enabled=args["enabled"]
+                require(type(enabled) is bool,"invalid retention setting")
+                if enabled: db.execute("INSERT OR IGNORE INTO history_settings VALUES(?,?)",(uid,gid))
+                else: db.execute("DELETE FROM history_settings WHERE owner=? AND gid=?",(uid,gid))
+                return True
+            cached={i:json.loads(raw) for i,raw in db.execute(
+                "SELECT id,data FROM history_cache WHERE owner=? AND gid=?",(uid,gid))}
+            raw=pack({"state":state,"cached":cached})
+            return {"checksum":digest(raw),"data":base64.b64encode(raw).decode()}
     if op == "append":
         return groups.append(user, args["gid"], args["event"])
     if op == "refresh":

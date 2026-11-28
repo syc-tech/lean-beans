@@ -1,6 +1,10 @@
 import Lean
 
 private def sources : List (String × String) := [
+  ("sprout_git.py", include_str "sprout_git.py"),
+  ("LIBHYDROGEN-LICENSE", include_str "crypto/vendor/LICENSE"),
+  ("history.py", include_str "history.py"),
+  ("replication.py", include_str "replication.py"),
   ("clients.py", include_str "clients.py"),
   ("tui.py", include_str "tui.py"),
   ("lean-toolchain", include_str "lean-toolchain"),

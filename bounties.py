@@ -106,12 +106,20 @@ def checker():
 
 
 @functools.lru_cache(maxsize=512)
-def check(goal, term=None, domain=None, arg=None, public_type=None, apply=False):
+def check(goal, term=None, domain=None, arg=None, public_type=None, apply=False, definitions=(), aliases=()):
     prefix = "" if domain is None else "let arg : " + render(domain) + " := " + render(arg) + "; "
     source = "import Init\nset_option autoImplicit false\nset_option maxHeartbeats 50000\n"
+    def bindings(items):
+        return "".join("let «"+name+"» := BeansRef_"+key+"; " for name,key in items)
+    for key,typ,value,deps in definitions:
+        name="BeansRef_"+key
+        if value is None:
+            source+="def "+name+" : Sort _ := "+render(typ)+"\n"
+        else:
+            source+="def "+name+" : "+render(typ)+" := "+bindings(deps)+render(value)+"\n"
     source += "def BeansGoal : Sort _ := " + prefix + render(goal) + "\n#print axioms BeansGoal\n"
     if term is not None:
-        answer = render(term)
+        answer = bindings(aliases)+render(term)
         if public_type is not None:
             source += "def BeansPublished : " + render(public_type) + " := " + answer + "\n"
             answer = "BeansPublished arg" if apply else "BeansPublished"

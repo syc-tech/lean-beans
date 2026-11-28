@@ -66,9 +66,28 @@ Sync checks the signed inventory against the configured peer identity, verifies 
 
 Peers are configured explicitly and synchronization is on demand. The HTTP endpoints are public reads of the server identity's signed inventory (`/inventory`) and advertised object bytes (`/objects/<sha256>`). Two servers can share the same project database and serve different identities on different ports. Network access beyond localhost requires a reachable bind address. The protocol authenticates the inventory signer and file contents. It does not provide encrypted transport or inventory freshness over plain HTTP.
 
+## Sprout Git remotes
+
+A sprout’s ID is the SHA-256 digest of its signed founding charter. That ID binds the founder, membership and charter nonce. Members keep independent Ed25519 signing keys. A unanimous certificate authorizes each protected branch change.
+
+Run `lake build` and add `$PWD/.lake/build/bin` to `PATH` in the Beans checkout. Set `BEANS_PROJECT` to the absolute path of the workspace containing your identity and peers when running Git outside it. Use the remote shown in the sprout’s **Git** tab.
+
+```sh
+git clone bean://<sprout-id> workshop
+cd workshop
+# Edit files, then stage and commit them with Git.
+git push origin HEAD:refs/heads/proposals/my-change
+```
+
+A push creates a named proposal. Review its actual Git diff in **Approvals** and sign. After every member approves, `git fetch origin` exposes the approved commit on `origin/main`. Direct pushes to main, force-updating an existing proposal, and deletion pushes are rejected. Start a fresh proposals branch from the approved tip for each change. Members must agree on a single successor of a given tip. This prototype accepts a self-contained Git pack of up to 1 MiB per push.
+
+Member clones also expose **sprout**, a snapshot of approved signed objects, plus individual **events/** and **reviews/** refs for inspecting changes with `git show`. A checkpoint starts a new Git projection for retained application state. Your own Git checkout can keep earlier commits.
+
+In **Git**, members can separately approve publishing an exact code commit and all its Git ancestors. A nonmember can clone the same URL using a configured local node (default `http://127.0.0.1:7331`, or set `BEANS_NODE`). Public clones see the approved public main branch. An ordinary seed can mirror and serve its signed publication after `beans sync`. An unpublished commit may still be part of a later commit’s public ancestry. The plural `beans://` scheme below continues to resolve pinned package releases.
+
 ## Distribute Lake packages over Beans
 
-Build the two executables in the Beans checkout and put their directory on the shell's search path. Run this once per shell, or install both binaries somewhere already on `PATH`.
+Build the executables in the Beans checkout and put their directory on the shell's search path. Run this once per shell, or install the binaries somewhere already on `PATH`.
 
 ```sh
 lake build
@@ -180,7 +199,7 @@ Open **Profiles** to publish a display name and description for the active ident
 
 In **Sprouts**, create a sprout with its members' public fingerprints. Its charter fixes the roster and gives it a stable ID. Share the invitation from **Members** so invited members can join through the mesh. Built-in services and registered handlers have one-member sprouts. Existing group charters keep their IDs and history.
 
-Open **Tasks & bounties** in a sprout to propose a description, Lean goal, required member signatures and reward. Use `Unit` and submit `Unit.unit` when the signatures themselves attest to the work. A zero reward denotes a task. Once the group approves it, the task appears in members’ open-work views. **Propose mesh publication** starts a separate unanimous vote. Peers verify the signed charter, task and publication before listing it. Publication exposes the task description, goal, reward and roster. Group replication currently sends plaintext through relays.
+Open **Tasks & bounties** in a sprout to propose a description, Lean goal, required member signatures and reward. Use `Unit` and submit `Unit.unit` when the signatures themselves attest to the work. A zero reward denotes a task. Once the group approves it, the task appears in members’ open-work views. **Propose mesh publication** starts a separate unanimous vote. Peers verify the signed charter, task and publication before listing it. Publication exposes the task description, goal, reward and roster. Member-to-member replication encrypts the request and reply bodies end to end.
 
 A member submits a Lean term to the task. Each replica checks it against the goal in the pinned Lean environment. Required signers approve that exact submission. Other members automatically acknowledge valid proofs during synchronization. Once a submission has every signature, the task closes. A disconnected replica can show its previous state until it syncs. A completed sprout bounty automatically awards its whole reward in sprout points to the member who submitted the certified proof. Replicas count each bounty once, including older completed bounties. If concurrent branches already certified different submissions, replicas resolve the recipient by the lowest certified proof ID when they sync. Lean clients can import `SproutTask` for the indexed `Beans.Fulfilled` receipt type and supply their verifier predicate.
 
@@ -190,6 +209,16 @@ Each sprout also has **Notes and modules**, **Seeding**, **Approvals**, and **Me
 
 In **Seeding**, propose an object by SHA-256 and source fingerprint or select a published object on this node. After approval every member can fetch a verified copy and serve it under the capability. **Propose withdrawal** removes that authorization once everyone signs. Withdrawal affects the capability's own serving entries; copies published independently may still exist. Each revision is a distinct snapshot with its own authorization.
 
-The author signs on submission. Other members sign the exact proposal in the capability's **Approvals** section. Chat messages automatically collect all members' signatures. Pending revisions stay visible to members, and a withholding or offline member blocks new commits. Members periodically exchange replicas through signed mesh requests. Relays can read the content. Identity backups include capability history and indexed seeds.
+The author signs on submission. Other members sign the exact proposal in the capability's **Approvals** section. Chat messages automatically collect all members' signatures. Pending revisions stay visible to members, and a withholding or offline member blocks new commits. Members periodically exchange replicas through signed mesh requests. Relay nodes see routing identities, timing and packet sizes. Public searches, approved publications and explicitly seeded objects remain readable. Identity backups include capability history and indexed seeds.
 
-This version supports up to eight members, 128 events per group, 12,000 UTF-8 bytes per chat message or document revision, and 16 MiB per seeded object. Mesh requests expire, suppress duplicates, and forward up to four hops and three neighbors per hop. Run `python3 tests/workspace.py` after building for the three-node integration test.
+This version supports up to eight members, 12,000 UTF-8 bytes per chat message or document revision, and 16 MiB per seeded object. Mesh requests expire, suppress duplicates, and forward up to four hops and three neighbors per hop. Run `python3 tests/workspace.py` after building for the three-node integration test.
+
+## Retention and object references
+
+**History** shows the last unanimously signed checkpoint, its generation, how many events have been discharged, and how much remains active. The founder coordinates automatic checkpoints. Received chat, settled task families, allocations, and eligible superseded revisions share a window of 300 historical events. Unresolved work, linked objects, current repository tips and live seed authorizations can increase the active count. An offline or withholding member delays compaction. An early discharge requires explicit approval from every member. A checkpoint rolls settled points into opening balances and commits to the previous checkpoint and retired history. A joining member verifies the roster’s certificate and current objects. Sealed peers advertise their retained generation and compare page hashes before exchanging data.
+
+**Keep a private cache** saves subsequently discharged bodies and votes on that member’s machine. **Save a private copy** exports this local cache and current state with a SHA-256 checksum in its filename. These local caches are also carried by identity backups. Private data already disclosed to a relay running an earlier release cannot be recalled.
+
+Browse a sprout’s **Object tree** to create nested tasks, types and typed terms. Use **Add named reference** to mount the same immutable object under several parents. Signing clients check for cycles. A proof submission can select local references as Lean variables. Their signed target IDs and the exact bindings used travel with the submission. A task used as a binding denotes its goal type, a proof denotes its checked term, and a typed term denotes its value.
+
+The executable includes libhydrogen’s portable C implementation (upstream revision `05d569efd91bde52f722f29b5937df99c75d22bc`, ISC license in `crypto/vendor/LICENSE`). Each server starts a fresh transport keypair. Its existing Ed25519 identity authenticates the key in a nonce-bound mesh response. Replica bodies use libhydrogen Noise N key exchange and authenticated secret boxes. Members running incompatible releases must upgrade to exchange replicas. Source builds need a C compiler, and the resulting platform-specific Beans binary contains the crypto code.

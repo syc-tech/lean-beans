@@ -115,7 +115,7 @@ INSTALL_MAIN = """import Lean
 
 def main (args : List String) : IO UInt32 := do
   let exe ← IO.appPath
-  let script := "import pathlib,sys; sys.beans_executable=sys.argv.pop(1); sys.path.insert(0,str(pathlib.Path(sys.beans_executable).resolve().parents[3]/'app')); import beans; beans.entry()"
+  let script := "import pathlib,sys; sys.beans_executable=sys.argv.pop(1); app=pathlib.Path(sys.beans_executable).resolve().parents[3]/'app'; sys.beans_crypto_executable=str(app/'native'/pathlib.Path(sys.beans_executable).name); sys.path.insert(0,str(app)); import beans; beans.entry()"
   let child ← IO.Process.spawn {
     cmd := "python3"
     args := #["-I", "-c", script, exe.toString] ++ args.toArray
@@ -151,12 +151,16 @@ def install_desktop():
     # Stage only distributable code. Project databases and keys belong to the calling workspace.
     app=root/"app"
     app.mkdir(exist_ok=True)
-    for name in ("beans.py","node_ui.py","groups.py","bounties.py","clients.py","tui.py","lean-toolchain"):
+    for name in ("beans.py","sprout_git.py","history.py","replication.py","node_ui.py","groups.py","bounties.py","clients.py","tui.py","lean-toolchain"):
         atomic_write(app/name,(SOURCE/name).read_bytes())
     for name in ("ui","desktop"):
         if (SOURCE/name).resolve()!=(app/name).resolve():
             shutil.copytree(SOURCE/name,app/name,dirs_exist_ok=True,ignore=shutil.ignore_patterns("gen","target"))
     (app/"native").mkdir(exist_ok=True)
+    source=Path(getattr(sys,"beans_crypto_executable",sys.beans_executable))
+    crypto=app/"native"/source.name
+    if source.resolve()!=crypto.resolve():
+        atomic_write(crypto,source.read_bytes(),0o755)
     if native.resolve()!=(app/"native"/WINDOW).resolve():
         atomic_write(app/"native"/WINDOW,native.read_bytes(),0o755)
     atomic_write(root/"Main.lean",INSTALL_MAIN.encode())
