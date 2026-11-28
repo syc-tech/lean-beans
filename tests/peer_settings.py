@@ -21,7 +21,7 @@ def test_peers():
         guest=json.loads(cli(project,"--identity","guest","status"))["id"]
         # Simulate a pre-defaults database with one customized and one empty account.
         custom="http://127.0.0.1:19001"
-        with sqlite3.connect(project/".beans/store.sqlite3") as db:
+        with sqlite3.connect(project/".leanbeans/store.sqlite3") as db:
             db.execute("DROP TABLE peer_migrations")
             db.execute("DELETE FROM seeds")
             db.execute("INSERT INTO seeds VALUES(?,?,?)",(guest,account["id"],custom))

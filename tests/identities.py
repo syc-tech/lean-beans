@@ -75,6 +75,9 @@ def test_process_identities():
             assert (restored / path).read_bytes() == b"Beans\x00"
             cli(restored, "checkout", path, success=False)
             assert inventory(first)["key"] != inventory(second)["key"]
+        before = cli(project, "status")
+        (project / ".leanbeans").rename(project / ".beans")
+        assert cli(project, "status") == before and not (project / ".leanbeans").exists()
         print("Passed process identity isolation, signed replication, and backup restoration.")
 
 

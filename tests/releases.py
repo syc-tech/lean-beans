@@ -70,7 +70,7 @@ def test_release():
                 command(consumer, "git", "ls-remote", "beans://wrong/geometry", env=env, ok=False)
                 # A seeder can substitute its own inventory, but cannot retag a
                 # publisher's signed commit or replace its bundle undetected.
-                with sqlite3.connect(replica / ".beans/store.sqlite3") as db:
+                with sqlite3.connect(replica / ".leanbeans/store.sqlite3") as db:
                     path, record_hash, raw = db.execute(
                         "SELECT path,hash,data FROM files JOIN objects USING(hash) "
                         "WHERE path LIKE '%/record'").fetchone()

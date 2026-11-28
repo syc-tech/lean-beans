@@ -16,7 +16,7 @@ def test():
     sys.beans_executable=str(ROOT/".lake/build/bin/beans")
     with tempfile.TemporaryDirectory() as tmp:
         beans.ROOT=Path(tmp)
-        beans.STATE=beans.ROOT/".beans"
+        beans.STATE=beans.state_dir(beans.ROOT)
         beans.initialize(True)
         with beans.database(True) as db:
             a=beans.resolve_identity(db,"default")

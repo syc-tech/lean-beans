@@ -302,7 +302,7 @@ def serve(address):
 if __name__=="__main__":
     import sprout_git
     beans.ROOT=Path(sys.argv[1])
-    beans.STATE=beans.ROOT/".beans"
+    beans.STATE=beans.state_dir(beans.ROOT)
     try:
         sprout_git.hook(*sys.argv[2:])
     except Exception as error:

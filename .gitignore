@@ -1,5 +1,6 @@
 /.lake/
 /.beans/
+/.leanbeans/
 __pycache__/
 /desktop/gen/
 /desktop/target/

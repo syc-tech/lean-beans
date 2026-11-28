@@ -23,8 +23,16 @@ if __name__ == "__main__":
     sys.modules["beans"] = sys.modules[__name__]
 import bean_events
 
+def state_dir(project):
+    """Keep existing identities in place when opening an older workspace."""
+    legacy = project / ".beans"
+    if (legacy / "store.sqlite3").is_file():
+        return legacy
+    return project / ".leanbeans"
+
+
 ROOT = Path.cwd().resolve()
-STATE = ROOT / ".beans"
+STATE = state_dir(ROOT)
 MAX_OBJECT = 16 * 1024 * 1024
 MAX_MANIFEST = 1024 * 1024
 NAMESPACE = "lean-beans.inventory.v1"
@@ -142,9 +150,15 @@ def resolve_identity(db, name):
 
 def initialize(create_default):
     os.umask(0o077)
-    require(not STATE.is_symlink(), ".beans must be a local directory")
+    require(not STATE.is_symlink(), f"{STATE.name} must be a local directory")
     STATE.mkdir(mode=0o700, exist_ok=True)
     STATE.chmod(0o700)
+    # Protect generated keys and caches even in a consuming project's Git repository.
+    try:
+        with (STATE / ".gitignore").open("x") as ignore:
+            ignore.write("*\n")
+    except FileExistsError:
+        pass
     with database(True) as db:
         for ddl in (*bean_events.DDL,
             "users(id TEXT PRIMARY KEY,name TEXT UNIQUE,pub TEXT,secret TEXT)",
@@ -452,10 +466,10 @@ def serve_git(url):
     else:
         # Lake fetches within .lake/packages; pins belong to the consuming project.
         project = next((p.parent for p in (start, *start.parents) if p.name == ".lake"), start)
-        ROOT = next((p for p in (project, *project.parents) if (p / ".beans/store.sqlite3").is_file()), None)
-    require(ROOT is not None and (ROOT / ".beans/store.sqlite3").is_file(),
+        ROOT = next((p for p in (project, *project.parents) if (state_dir(p) / "store.sqlite3").is_file()), None)
+    require(ROOT is not None and (state_dir(ROOT) / "store.sqlite3").is_file(),
             "no Beans project found; set BEANS_PROJECT to the consuming project")
-    STATE = ROOT / ".beans"
+    STATE = state_dir(ROOT)
     if url.startswith("bean://"):
         initialize(False)
         import sprout_git

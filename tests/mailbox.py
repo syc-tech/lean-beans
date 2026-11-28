@@ -36,14 +36,14 @@ def test_mailbox():
             cli(sender,"seed",router,origin)
             mid = mail(sender,"send",router,bob,"letter")["id"]
             assert mail(sender,"status",router,mid)["state"] == "pending"
-            with sqlite3.connect(relay/".beans/store.sqlite3") as db:
+            with sqlite3.connect(relay/".leanbeans/store.sqlite3") as db:
                 raw, payload = db.execute("SELECT offer,payload FROM mail_pending").fetchone()
                 assert content not in payload
             offer = json.loads(raw)
             duplicate = events.call(origin,"mail.offer",{"signed":offer,"bytes":base64.b64encode(payload).decode()})
             assert duplicate["id"] == mid and duplicate["state"] == "pending"
             events.verify_pending(duplicate,router,mid)
-            with sqlite3.connect(sender/".beans/store.sqlite3") as db:
+            with sqlite3.connect(sender/".leanbeans/store.sqlite3") as db:
                 db.row_factory = sqlite3.Row
                 user = db.execute("SELECT * FROM users").fetchone()
             for action,fields in (("get",dict(id=mid,until=int(time.time())+60)),
@@ -74,7 +74,7 @@ def test_mailbox():
             assert closed["state"] == "received"
             retry = events.call(origin,"mail.receipt",{"signed":closed["receipt"]})
             assert retry == closed
-            with sqlite3.connect(relay/".beans/store.sqlite3") as db:
+            with sqlite3.connect(relay/".leanbeans/store.sqlite3") as db:
                 assert db.execute("SELECT count(*) FROM mail_pending").fetchone() == (0,)
                 assert db.execute("SELECT count(*) FROM mail_log").fetchone() == (1,)
         cli(recipient,"export","backup")

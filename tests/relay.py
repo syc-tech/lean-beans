@@ -38,7 +38,7 @@ def test_relay():
             cli(relay,"sync",alice)
             assert inventory(r)["files"]["seeds/"+alice+"/sample.lean"]==h
             with urlopen(r+"/objects/"+h) as obj:assert obj.read()==data
-            with sqlite3.connect(relay/".beans/store.sqlite3") as db:
+            with sqlite3.connect(relay/".leanbeans/store.sqlite3") as db:
                 assert db.execute("SELECT count(*) FROM replicas").fetchone()==(0,)
         # A restart with saved memberships and redirected stdin also defaults to serving bytes.
         with server(left,"default",implicit=True) as a:
