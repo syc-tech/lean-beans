@@ -25,7 +25,7 @@ def test():
         gid=groups.create(a,"Private attendance",[b["id"]])
         def state(user):
             with beans.database() as db:return groups.read(db,user["id"],gid)
-        servers={u["id"]:SimpleNamespace(box_keys=replication.box(0)) for u in (a,b)}
+        servers={u["id"]:SimpleNamespace(box_keys=replication.box(0),sync_sprouts=True) for u in (a,b)}
         users={u["id"]:u for u in (a,b)}
         packets=[]
         def relay(server,user,kind,args,dest):

@@ -69,6 +69,8 @@ def receive(server,user,origin,cipher):
     require(msg["sender"]==origin and msg["recipient"]==user["id"],"wrong replica endpoints")
     gid=msg["gid"]
     op=msg["op"]
+    if op=="push":
+        require(server.sync_sprouts,"automatic member pushes are disabled; sync from the local workspace")
     with database(op=="push") as db:
         row=db.execute("SELECT state FROM replicas WHERE owner=? AND gid=?",(user["id"],gid)).fetchone()
         require(row and origin in json.loads(row[0])["charter"]["body"]["members"],"group unavailable")
@@ -86,7 +88,7 @@ def receive(server,user,origin,cipher):
     return seal(msg["reply"],result)
 
 
-def exchange(server,user,gid,peer,query,joining=False):
+def exchange(server,user,gid,peer,query,joining=False,fetch_join=False):
     keys,_=query(server,user,"replica-key",{},peer)
     if peer not in keys:
         return False
@@ -97,6 +99,10 @@ def exchange(server,user,gid,peer,query,joining=False):
         require(peer in answers,"encrypted member unavailable or replica changed")
         return unseal(server,answers[peer])
     head=call("head")
+    if fetch_join:
+        parts=[call("page",index=i,revision=head["revision"]) for i in range(head["pages"])]
+        require(parts and all(groups.signer("charter",p["charter"])==peer for p in parts),"invalid invitation founder")
+        return parts
     with database() as db:
         local=groups.read(db,user["id"],gid)
     if local and history.generation(local)>head["retention"]["generation"]:

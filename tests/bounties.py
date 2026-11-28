@@ -32,7 +32,7 @@ def test_proofs():
         cli(author, "term", "Nat -> Nat", "Nat.succ")
         private = cli(ask, "bounty", "arg = 3", "--domain", "Nat", "--arg", "3", "--reward", "20")
         bad = cli(ask, "bounty", "arg = 3", "--domain", "Nat", "--arg", "4", "--reward", "1")
-        with server(ask, "default") as ask_url, server(author, "default") as author_url:
+        with server(ask, "default",serve_proofs=True) as ask_url, server(author, "default",serve_proofs=True) as author_url:
             cli(relay, "seed", requester, ask_url)
             cli(relay, "seed", provider, author_url)
             cli(ask, "seed", provider, author_url)

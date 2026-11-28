@@ -1,6 +1,7 @@
 """Project-local Beans peer. Python 3.9+ and OpenSSH 8.2+."""
 import argparse
 import base64
+import contextvars
 import contextlib
 import hashlib
 import json
@@ -26,6 +27,8 @@ NAMESPACE = "lean-beans.inventory.v1"
 CAPS = ["serve-objects", "signed-inventory", "signed-releases", "mesh-lookup", "proof-bounties-v1", "forward-bounty-search", "group-replication", "markdown-notes"]
 PEER_ERRORS = (ValueError, OSError, KeyError, TypeError, AttributeError, HTTPException, subprocess.SubprocessError)
 DIGEST = re.compile(r"[0-9a-f]{64}")
+
+RELAY_CAPS = ["serve-objects", "signed-inventory", "mesh-lookup", "mesh-relay-v1"]
 
 
 def require(ok, message):
@@ -68,8 +71,24 @@ def key_file(secret=None):
         yield path
 
 
+_transaction = contextvars.ContextVar("beans_transaction", default=None)
+
+
+@contextlib.contextmanager
+def transaction():
+    with database(True) as db:
+        token = _transaction.set(db)
+        try:
+            yield db
+        finally:
+            _transaction.reset(token)
+
+
 @contextlib.contextmanager
 def database(write=False):
+    if _transaction.get() is not None:
+        yield _transaction.get()
+        return
     db = sqlite3.connect(STATE / "store.sqlite3", timeout=15)
     db.row_factory = sqlite3.Row
     try:
@@ -119,6 +138,7 @@ def initialize(create_default):
             "files(owner TEXT,path TEXT,hash TEXT,PRIMARY KEY(owner,path))",
             "history_settings(owner TEXT,gid TEXT,PRIMARY KEY(owner,gid))",
             "history_cache(owner TEXT,gid TEXT,id TEXT,generation INTEGER,data BLOB,PRIMARY KEY(owner,gid,id))",
+            "drafts(id INTEGER PRIMARY KEY AUTOINCREMENT,owner TEXT,op TEXT,args TEXT,UNIQUE(owner,op,args))",
             "replicas(owner TEXT,gid TEXT,state TEXT,PRIMARY KEY(owner,gid))",
             "proof_private(owner TEXT,kind TEXT,id TEXT,data TEXT,PRIMARY KEY(owner,kind,id))",
             "objects(hash TEXT PRIMARY KEY,data BLOB)",
@@ -169,9 +189,9 @@ def checked_files(mapping):
     return mapping
 
 
-def manifest(db, user):
+def manifest(db, user, capabilities=CAPS):
     body = {"version": 1, "key": user["pub"], "name": user["name"],
-            "capabilities": CAPS, "files": files(db, user["id"])}
+            "capabilities": capabilities, "files": files(db, user["id"])}
     envelope = signed(user, NAMESPACE, body)
     return pack({"inventory": body, "signature": envelope["signature"]})
 
@@ -465,10 +485,14 @@ class Handler(BaseHTTPRequestHandler):
             super().log_message(pattern, *args)
 
     def do_POST(self):
+        if self.path.startswith("/node/ui/") and not self.server.workspace_enabled:
+            return self.send_error(404)
         if self.path == "/node/relay" or self.path.startswith("/node/ui/"):
             import node_ui
             return node_ui.handle(self, True)
         if self.path in ("/proof/submit", "/proof/invoke"):
+            if not self.server.serve_proofs:
+                return self.send_error(404)
             import bounties
             return bounties.handle_post(self)
         if self.path != "/mesh/announce":
@@ -485,12 +509,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path in ("/", "/style.css", "/app.js", "/katex.js", "/markdown.js"):
+            if not self.server.workspace_enabled:
+                return self.send_error(404)
             import node_ui
             return node_ui.handle(self, False)
         with database() as db:
             user = db.execute("SELECT * FROM users WHERE id=?", (self.server.identity_id,)).fetchone()
             if self.path == "/inventory":
-                data, kind = manifest(db, user), "application/json"
+                data, kind = manifest(db, user, self.server.capabilities), "application/json"
             elif self.path.startswith("/mesh/find/") and DIGEST.fullmatch(self.path[11:]):
                 data = pack(mesh_lookup(db, user, self.path[11:], self.server.mesh))
                 kind = "application/json"
@@ -663,12 +689,20 @@ def main():
         sub = subs.add_parser(cmd)
         for p in params:
             sub.add_argument(p)
+        if cmd == "serve":
+            sub.add_argument("--relay-only", action="store_true", help=argparse.SUPPRESS)  # compatibility with deployed units
+            sub.add_argument("--workspace",action="store_true",help="also provide the local workspace UI")
         if cmd == "import":
             sub.add_argument("--name", help="local name for the restored identity")
     import bounties
     bounties.arguments(subs)
     parser.add_argument("--forward", action="store_true", help="automatically refer matching public beans")
+    parser.add_argument("--serve-proofs",action="store_true",help="accept peer proof submissions and invoke registered local handlers")
+    parser.add_argument("--sync-sprouts",action="store_true",help="accept member pushes and automatically validate and synchronize joined sprouts")
     a = parser.parse_args()
+    relay_only = getattr(a,"relay_only",False)
+    if relay_only and (a.forward or a.serve_proofs or a.sync_sprouts or a.workspace):
+        parser.error("--relay-only conflicts with workspace or peer execution options")
     import clients
     if (a.gui or a.web) and a.cmd is not None:
         parser.error("--web and --gui are standalone launch modes")
@@ -677,31 +711,47 @@ def main():
         return
     initialize(create_default=a.cmd != "import")
     if a.cmd in (None, "serve"):
+        workspace = (getattr(a,"workspace",False) or a.sync_sprouts or a.gui or a.web
+                     or (a.cmd is None and sys.stdin.isatty()))
         name = a.identity
         if name is None and sys.stdin.isatty() and not a.gui and not a.web:
             with database() as db:
                 multiple = db.execute("SELECT COUNT(*) FROM users").fetchone()[0] > 1
-            if multiple or a.cmd == "serve":
+            if multiple:
                 name = picker(None)
         with database() as db:
             user = resolve_identity(db, name)
-        def configure(server, stop):
+        def configure(server, stop, user=user, primary=True):
+            server.workspace_enabled = workspace
+            server.serve_proofs = primary and a.serve_proofs
+            server.sync_sprouts = a.sync_sprouts
+            server.capabilities = list(RELAY_CAPS)
+            if workspace:
+                server.capabilities.extend(["signed-releases","forward-bounty-search","markdown-notes"])
+            if server.sync_sprouts:
+                server.capabilities.append("group-replication")
+            if server.serve_proofs:
+                server.capabilities.append("proof-bounties-v1")
             server.identity_id = user["id"]
-            print(f"Serving as {user['name']} ({user['id']})", file=sys.stderr)
-            print(f"Beans listening on {a.bind}:{server.server_port}", flush=True)
+            if primary: print(f"Serving as {user['name']} ({user['id']})", file=sys.stderr)
+            if primary: print(f"Beans listening on {a.bind}:{server.server_port}", flush=True)
             server.mesh = Mesh()
             import node_ui
-            server.box_keys = node_ui.replication.box(0)
-            require(len(server.box_keys)==64,"packaged encryption unavailable")
             server.seen = {}
             server.seen_lock = threading.Lock()
             server.relay_slots = threading.BoundedSemaphore(12)
             server.ui_slots = threading.BoundedSemaphore(8)
-            threading.Thread(target=node_ui.sync_loop, args=(server, stop), daemon=True).start()
-            server.proof_slots = threading.BoundedSemaphore(2)
-            if a.forward:
+            if workspace:
+                server.box_keys = node_ui.replication.box(0)
+                require(len(server.box_keys)==64,"packaged encryption unavailable")
+            if server.sync_sprouts:
+                threading.Thread(target=node_ui.sync_loop, args=(server, stop), daemon=True).start()
+            if server.serve_proofs:
+                server.proof_slots = threading.BoundedSemaphore(2)
+            server.forward_proofs = a.forward and primary
+            if server.forward_proofs:
                 threading.Thread(target=bounties.forward_loop, args=(user, stop), daemon=True).start()
-            if a.advertise:
+            if a.advertise and primary:
                 _, origin = seed_values(user["id"], a.advertise)
                 if urlsplit(origin).port == 0:
                     origin = origin[:-1] + str(server.server_port)

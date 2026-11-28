@@ -35,7 +35,7 @@ def test_workspace():
             path.mkdir()
         alice, router, bob = [json.loads(cli(p,"status"))["id"] for p in (a,r,b)]
         bid = cli(b,"bounty","True -> True","--reward","10")
-        with server(a,"default") as left, server(r,"default") as mid, server(b,"default") as right:
+        with server(a,"default",sync_sprouts=True) as left, server(r,"default",sync_sprouts=True) as mid, server(b,"default",sync_sprouts=True) as right:
             for src, peer, url in ((a,router,mid),(b,router,mid),(r,alice,left),(r,bob,right)):
                 cli(src,"seed",peer,url)
             with urlopen(left) as html:
@@ -185,7 +185,7 @@ def test_workspace():
             restored=Path(tmp)/"restore"
             restored.mkdir()
             cli(restored,"import",str(a/"backup"))
-            with server(restored,"default") as recovered:
+            with server(restored,"default",sync_sprouts=True) as recovered:
                 assert group(recovered,gid)==group(left,gid)
                 assert action(recovered,"workspace")["profile"]==updated
             assert all(g["service"] and g["members"]==[router] for g in action(mid,"workspace")["groups"])

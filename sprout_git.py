@@ -246,13 +246,20 @@ def cached_offer(db,uid,gid):
     return max(candidates,key=lambda p:p[0])[1] if candidates else None
 
 
-def serve(gid):
+def serve(address):
     import clients
+    gid,scoped,account=address.partition("/")
     require(DIGEST.fullmatch(gid),"expected a sprout charter fingerprint")
     with database() as db:
-        user=beans.resolve_identity(db,os.environ.get("BEANS_IDENTITY"))
+        if scoped:
+            require(DIGEST.fullmatch(account),"expected a member account fingerprint")
+            user=db.execute("SELECT * FROM users WHERE id=?",(account,)).fetchone()
+            require(user,"member account is not available in this Beans project")
+        else:
+            user=beans.resolve_identity(db,os.environ.get("BEANS_IDENTITY"))
         uid=user["id"]
         state=groups.read(db,uid,gid)
+        require(not scoped or state,"this account has not joined the sprout")
     for line in sys.stdin.buffer:
         command=line.strip()
         if command==b"capabilities":
@@ -300,3 +307,44 @@ if __name__=="__main__":
         sprout_git.hook(*sys.argv[2:])
     except Exception as error:
         sys.exit(str(error))
+
+
+def draft_diff(before,after):
+    """Use the event projection's content paths for an unsigned change."""
+    with tempfile.TemporaryDirectory() as repo:
+        make_bare(repo)
+        def tree(files):
+            rows=[]
+            for name,text in files.items():
+                blob=cmd(repo,"hash-object","-w","--stdin",data=text.encode()).strip()
+                rows.append(b"100644 blob "+blob+b"\t"+name.encode()+b"\n")
+            return cmd(repo,"mktree",data=b"".join(rows)).decode().strip()
+        return preview(cmd(repo,"diff","--no-ext-diff","--no-textconv",tree(before),tree(after)))
+
+
+def prepare_files(state,gid,files,stage=False,preview_only=False):
+    """Apply immutable file snapshots to the current approved tree in an isolated index."""
+    parent,head=main_event(state)
+    with tempfile.TemporaryDirectory() as repo:
+        make_bare(repo)
+        base=genesis(repo,gid)
+        if head:
+            unpack(repo,dict(head,initial=head["parents"]==[gid]))
+            base=head["commit"]
+        cmd(repo,"read-tree",base)
+        for item in files:
+            path=beans.file_name(item["path"])
+            entry=cmd(repo,"--literal-pathspecs","ls-tree",base,"--",path).decode().partition("\t")[0]
+            require(not entry or entry.startswith(("100644 blob ","100755 blob ")),"expected a regular file")
+            if stage:item["previous"]=entry
+            require(entry==item["previous"],"file changed in this sprout; restage "+path)
+            blob=cmd(repo,"hash-object","-w","--stdin",data=base64.b64decode(item["data"],validate=True)).decode().strip()
+            require(not entry.endswith(" "+blob),"file already matches the approved version: "+path)
+            mode=entry.split()[0] if entry else "100644"
+            cmd(repo,"update-index","--add","--cacheinfo",mode,blob,path)
+        if stage:return
+        if preview_only:return preview(cmd(repo,"diff","--cached","--no-ext-diff","--no-textconv",base))
+        tree=cmd(repo,"write-tree").decode().strip()
+        tip=commit(repo,tree,"Update "+", ".join(f["path"] for f in files)+"\n",[base])
+        return dict(kind="git-change",parents=[parent or gid],ref="refs/heads/proposals/files-"+tip,
+                    base=base,commit=tip,pack=pack_git(repo,tip))

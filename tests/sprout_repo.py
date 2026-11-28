@@ -23,7 +23,7 @@ def test():
         a,b,c=[root/k for k in "abc"]
         for p in (a,b,c):p.mkdir()
         alice,bob,observer=[json.loads(cli(p,"status"))["id"] for p in (a,b,c)]
-        with server(a,"default") as left,server(b,"default") as right,server(c,"default") as outside:
+        with server(a,"default",sync_sprouts=True) as left,server(b,"default",sync_sprouts=True) as right,server(c,"default",sync_sprouts=True) as outside:
             for project,peer,url in [(a,bob,right),(b,alice,left),(c,bob,right),(b,observer,outside)]:
                 cli(project,"seed",peer,url)
             gid=action(left,"create",name="Reviewers",members=[bob])
@@ -71,7 +71,7 @@ def test():
             else:raise AssertionError("accepted a cycle")
             assert group(left,gid)["points"]["total"]=="3"
             cli(c,"sync",bob)
-        with server(c,"default") as seed_only:
+        with server(c,"default",sync_sprouts=True) as seed_only:
             git(root,c,"clone",remote,"offline-public",url=seed_only)
             assert (root/"offline-public"/"demo.txt").read_text()=="proposed change\n"
     print("Passed private clone, reviewed push, public clone, subtasks and shared Lean bindings.")

@@ -1,5 +1,18 @@
 # Lean Beans
 
+## First run on macOS or Linux
+
+1. Install Lean and Lake using the [Lean installation guide](https://lean-lang.org/install/). You also need Python 3.9 or newer, Git, OpenSSH with `ssh-keygen` and `ssh-keygen -Y sign` support, and a C compiler (`cc`).
+2. Unzip the Beans source bundle into a folder you want to keep. Open a terminal in the folder containing `lakefile.lean` and run:
+
+   ```sh
+   lake exe beans --web
+   ```
+
+3. Keep the terminal running while you use the browser. The first launch builds Beans and automatically creates a local account called **default** with its own Ed25519 key. Starting again in the same project reuses that key. To set a display name, open **Home → Profile**, choose **Stage profile**, then **Commit → Commit changes**.
+
+To join someone’s sprout, give its founder the public fingerprint from `lake exe beans list` in a second terminal in the same folder. The founder includes it when creating the sprout and gives you an invitation plus a reachable peer fingerprint and URL. Add that peer with `lake exe beans seed PEER_FINGERPRINT PEER_URL`, then open **Sprouts → Join a sprout**, paste the invitation, stage membership and commit.
+
 Run `lake exe beans` in a terminal to open the keyboard-driven workspace. Use ↑/↓ or j/k to select, Enter to open, and q or Esc to go back. First launch generates an Ed25519 identity; with several identities the terminal offers a picker. Clients share the local node API.
 
 | Command | Client |
@@ -7,7 +20,8 @@ Run `lake exe beans` in a terminal to open the keyboard-driven workspace. Use �
 | `lake exe beans` | Terminal workspace |
 | `lake exe beans --web` | Workspace in the default browser |
 | `lake exe beans --gui` | Native Tauri window |
-| `lake exe beans serve` | Headless peer |
+| `lake exe beans serve` | Headless mesh relay and object server (default) |
+| `lake exe beans serve --workspace` | Headless peer with a loopback workspace |
 | `lake exe beans install-desktop` | Install a desktop launcher and a Lake project in `~/.leanbeans` |
 
 Use `beans` directly when the build's `.lake/build/bin` directory is on your PATH. By default clients use loopback port 7331. They reuse a matching project's running node after checking its signed identity and project path. If the default port is occupied by another project, a client starts its own node on an available port. An explicit `--port` is respected. Quitting a TUI or closing a native window stops a node started by that client. A browser client that starts a node keeps running until Ctrl-C. Invoking Beans with redirected input and no client flag retains the headless behavior.
@@ -18,13 +32,21 @@ From this checkout, run `python3 tests/demo.py --open` on macOS or Linux with La
 
 **Bea** issues the bounty, **Ari** submits the proof, and **Sam** observes the public mesh. Bea and Ari already belong to **Proof workshop**. Its ten-point bounty, **Prove the identity implication**, starts approved inside the sprout. Sam reaches Bea through Ari.
 
+For each publication, proof submission, or acceptance below, open **Commit** at the top, review the staged diff, and choose **Commit changes**. Each account has its own staging area.
+
 1. In Sam’s **Bounties & open tasks**, search for **identity implication**. Three nodes respond and the search is empty.
-2. In Bea’s **Proof workshop → Tasks & bounties**, choose **Propose mesh publication**. The task names Ari as the outstanding signer.
-3. In Ari’s sprout, choose **Sync group → Approvals → Approve and sign**, then **Sync group** again. Repeat Sam’s search to see the public bounty.
+2. In Bea’s **Sprouts → Proof workshop → Tasks & bounties**, choose **Propose mesh publication**. The task names Ari as the outstanding signer.
+3. In Ari’s sprout, choose **Tasks & bounties → Sync group → Publish bounty**, then **Sync group** again. Repeat Sam’s search to see the public bounty.
 4. In Ari’s **Tasks & bounties → Submit a proof**, try `True.intro`. Lean rejects it. Submit `fun P => fun p => p` for the goal `forall (P : Prop), P -> P`.
-5. In Bea’s sprout, choose **Sync group → Tasks & bounties → Sign this proof**, then **Sync group → Points**. Ari has 10 points and a 100% share. Repeat Sam’s search and the open bounty is gone.
+5. In Bea’s sprout, choose **Sync group → Tasks & bounties → Accept proof**, then **Sync group → Points**. Ari has 10 points and a 100% share. Repeat Sam’s search and the open bounty is gone.
 
 The automated rehearsal runs these interactions in a fresh Chrome session. With Google Chrome installed, install `playwright==1.56.0` into a Python virtual environment and run `python tests/browser_demo.py` from that environment. Playwright is needed only for the automated rehearsal.
+
+**Home** groups the current account’s activity, authored objects, requests, files and sprouts. Use the global account menu to switch between identities in the current project. Browser tabs remember their own selection. The original node keeps serving its launch identity, and the selected account has its own peer and replication context. The web and desktop clients share this interface.
+
+Home also has a personal sprout for tasks and notes. **Home → Sprouts** lists memberships. The global **Sprouts** directory also discovers groups with published notes, seeded objects, open tasks, or Git repositories. Create and join each open a dedicated form. Edit your display name and description in **Home → Profile**. **People** lists published profiles. In **Sprouts → [sprout] → Profile**, members can edit the same two fields for their group and review it through the same unanimous approval process as other shared changes.
+
+The top **Commit** button reviews the active account’s changes for the sprout you are viewing. Home uses your personal sprout. Enter a project-relative path to stage a snapshot, then check the files and actions to send together. Unchecked entries stay staged. The selected files form one Git proposal. When a shared sprout approves that proposal, you can push another file commit on top. The terminal offers **Staged changes** inside Home and each sprout.
 
 ### Desktop setup
 
@@ -66,11 +88,15 @@ Sync checks the signed inventory against the configured peer identity, verifies 
 
 Peers are configured explicitly and synchronization is on demand. The HTTP endpoints are public reads of the server identity's signed inventory (`/inventory`) and advertised object bytes (`/objects/<sha256>`). Two servers can share the same project database and serve different identities on different ports. Network access beyond localhost requires a reachable bind address. The protocol authenticates the inventory signer and file contents. It does not provide encrypted transport or inventory freshness over plain HTTP.
 
+On a public bootstrap host, run `beans serve` with the desired bind and advertise options before `serve`. The signed inventory advertises `mesh-relay-v1`. The process serves indexed object bytes, participates in mesh discovery, and forwards signed mesh queries, including sealed messages addressed to other members. It disables the workspace API, proof endpoints, local mesh handlers and sprout synchronization. Existing replicas are left on disk and are not resumed by this process. To seed an authorized source, the operator configures its fingerprint and runs `beans sync PEER_ID` in the same project under the serving identity. Mirrored bytes are checked against the signed inventory and their hashes. A seed need not join a sprout.
+
+A TUI, browser or desktop launch opens the local workspace. **Sync group**, joining a sprout, and committing changes can validate incoming member data locally. To opt into unattended validation of joined sprouts and incoming member pushes, run `lake exe beans --sync-sprouts --web` or `lake exe beans --sync-sprouts serve`. Workspace and sync access do not enable the standalone proof endpoints. To accept legacy bounty responses and run explicitly configured private handlers for peers, use `lake exe beans --serve-proofs serve` under the intended provider identity. `--forward` separately opts into checking and forwarding public bounty matches.
+
 ## Sprout Git remotes
 
 A sprout’s ID is the SHA-256 digest of its signed founding charter. That ID binds the founder, membership and charter nonce. Members keep independent Ed25519 signing keys. A unanimous certificate authorizes each protected branch change.
 
-Run `lake build` and add `$PWD/.lake/build/bin` to `PATH` in the Beans checkout. Set `BEANS_PROJECT` to the absolute path of the workspace containing your identity and peers when running Git outside it. Use the remote shown in the sprout’s **Git** tab.
+Run `lake build` and add `$PWD/.lake/build/bin` to `PATH` in the Beans checkout. Set `BEANS_PROJECT` to the absolute path of the workspace containing your identity and peers when running Git outside it.
 
 ```sh
 git clone bean://<sprout-id> workshop
@@ -79,11 +105,13 @@ cd workshop
 git push origin HEAD:refs/heads/proposals/my-change
 ```
 
-A push creates a named proposal. Review its actual Git diff in **Approvals** and sign. After every member approves, `git fetch origin` exposes the approved commit on `origin/main`. Direct pushes to main, force-updating an existing proposal, and deletion pushes are rejected. Start a fresh proposals branch from the approved tip for each change. Members must agree on a single successor of a given tip. This prototype accepts a self-contained Git pack of up to 1 MiB per push.
+For direct Git commands in a multi-account project, set `BEANS_IDENTITY` to the local account name for that invocation. In the UI the active account supplies the signer.
+
+A push creates a named proposal. Open the proposed commit in the sprout’s **Object tree**, review its diff, and choose **Merge commit**. After every member approves, `git fetch origin` exposes the approved commit on `origin/main`. Direct pushes to main, force-updating an existing proposal, and deletion pushes are rejected. Start a fresh proposals branch from the approved tip for each change. Members must agree on a single successor of a given tip. This prototype accepts a self-contained Git pack of up to 1 MiB per push.
 
 Member clones also expose **sprout**, a snapshot of approved signed objects, plus individual **events/** and **reviews/** refs for inspecting changes with `git show`. A checkpoint starts a new Git projection for retained application state. Your own Git checkout can keep earlier commits.
 
-In **Git**, members can separately approve publishing an exact code commit and all its Git ancestors. A nonmember can clone the same URL using a configured local node (default `http://127.0.0.1:7331`, or set `BEANS_NODE`). Public clones see the approved public main branch. An ordinary seed can mirror and serve its signed publication after `beans sync`. An unpublished commit may still be part of a later commit’s public ancestry. The plural `beans://` scheme below continues to resolve pinned package releases.
+From the commit object, members can separately approve publishing an exact code commit and all its Git ancestors. A nonmember can clone the public address `bean://<sprout-id>` using a configured local node (default `http://127.0.0.1:7331`, or set `BEANS_NODE`). Public clones see the approved public main branch. An ordinary seed can mirror and serve its signed publication after `beans sync`. An unpublished commit may still be part of a later commit’s public ancestry. The plural `beans://` scheme below continues to resolve pinned package releases.
 
 ## Distribute Lake packages over Beans
 
@@ -157,7 +185,7 @@ beans term 'forall (P : Prop), P -> P' 'fun P => fun h => h'
 
 A referrer can configure both peers and run `beans --forward serve`. Every 15 seconds it polls configured peers for open bounties and public terms, also considering its own published and seeded terms. It checks a candidate at its declared type and checks whether the typed value fulfills the bounty. For an input-bearing bounty it can also try applying a published function to the supplied argument. It sends a signed referral with the original author's signed bean. Use `beans forward` for a single pass.
 
-The requester inspects signed candidates and chooses one:
+Run `beans --serve-proofs serve` on the requester to receive peer submissions. The requester inspects signed candidates and chooses one:
 
 ```sh
 beans responses "$BOUNTY_ID"
@@ -172,6 +200,7 @@ A provider binds an executable on its own machine to a public handler interface.
 
 ```sh
 beans handler equals-three Nat 'arg = 3' ./prove-three
+beans --serve-proofs serve
 ```
 
 Beans invokes this operator-selected executable with one JSON object on standard input containing `domain`, `argument`, `goal`, and `bounty`. On success the executable writes a JSON object with a `term` string to standard output. For input `3`, the example program could return `{"term":"Eq.refl arg"}`. It should exit with a nonzero status if it cannot answer. The eight-second execution limit applies to the local executable. Its path and implementation stay on the provider. As a network-facing handler it should process the input expression as data.
@@ -193,7 +222,7 @@ Protocol v1 pins the installed Lean compiler commit and imports `Init`. The chec
 
 ## Local workspace, groups and documents
 
-Open [the local Beans workspace](http://127.0.0.1:7331/) while `lake exe beans serve` runs. The browser talks to the local node. **Bounties & open tasks** combines open work in your sprouts with published work discovered through peers. The view reports how many nodes responded and whether the search was partial. Existing CLI proof requests appear in the issuing identity’s one-member `proof-requests` sprout. CLI proof forwarding uses `--forward`.
+Open [the local Beans workspace](http://127.0.0.1:7331/) while `lake exe beans serve --workspace` runs. The browser talks to the local node. **Bounties & open tasks** combines open work in your sprouts with published work discovered through peers. The view reports how many nodes responded and whether the search was partial. Existing CLI proof requests appear in the issuing identity’s one-member `proof-requests` sprout. CLI proof forwarding uses `--forward`.
 
 Open **Profiles** to publish a display name and description for the active identity. The node signs the profile and lists it in its public inventory. Peers can browse profiles through the mesh, including copies served by a seed after synchronization. The directory verifies signatures, identifies authors by key fingerprint, and shows the newest signed revision it finds. The display name can change or match another member's name. Identity backups include the published profile.
 
@@ -205,11 +234,11 @@ A member submits a Lean term to the task. Each replica checks it against the goa
 
 In **Points**, members can see each balance, its percentage of all issued points in this sprout, and the awards behind it. **Allocate points** proposes issuing additional whole points to one or more members with a stated reason. Balances change when every member signs the same allocation. An empty sprout starts at zero points and every member displays 0%.
 
-Each sprout also has **Notes and modules**, **Seeding**, **Approvals**, and **Members**. Add a Markdown note sub-capability, chat, or package reference. Notes inherit their capability's roster. Within a note, compose a Markdown/LaTeX revision or load a project Markdown file. Selecting **Publish and seed this revision** asks members to authorize serving that exact snapshot. Readers can discover published snapshots in the note library and verify their group charter, module, revision, and unanimous signatures. The library also opens local project files and earlier identity-published notes.
+Each sprout includes **Notes and modules** and **Members**. Add a Markdown note sub-capability, chat, or package reference. Notes inherit their capability's roster. Within a note, compose a Markdown/LaTeX revision or load a project Markdown file. Selecting **Publish and seed this revision** asks members to authorize serving that exact snapshot. Readers can discover published snapshots in the note library and verify their group charter, module, revision, and unanimous signatures. The library also opens local project files and earlier identity-published notes.
 
-In **Seeding**, propose an object by SHA-256 and source fingerprint or select a published object on this node. After approval every member can fetch a verified copy and serve it under the capability. **Propose withdrawal** removes that authorization once everyone signs. Withdrawal affects the capability's own serving entries; copies published independently may still exist. Each revision is a distinct snapshot with its own authorization.
+In **Home → Files**, select a published file and a sprout to seed it. In the sprout’s object tree you can also enter a peer object by SHA-256 and source fingerprint. After approval every member can fetch a verified copy and serve it under the capability. **Request stop seeding** removes that authorization once everyone signs. Withdrawal affects the capability's own serving entries; copies published independently may still exist. Each revision is a distinct snapshot with its own authorization.
 
-The author signs on submission. Other members sign the exact proposal in the capability's **Approvals** section. Chat messages automatically collect all members' signatures. Pending revisions stay visible to members, and a withholding or offline member blocks new commits. Members periodically exchange replicas through signed mesh requests. Relay nodes see routing identities, timing and packet sizes. Public searches, approved publications and explicitly seeded objects remain readable. Identity backups include capability history and indexed seeds.
+UI submissions and review decisions are signed when the member commits their staged batch. Members act on the exact change from the object itself. Beans records their decisions using their identity keys. Chat messages automatically collect all members' signatures. Pending revisions stay visible to members, and a withholding or offline member blocks new commits. Members periodically exchange replicas through signed mesh requests. Relay nodes see routing identities, timing and packet sizes. Public searches, approved publications and explicitly seeded objects remain readable. Identity backups include capability history and indexed seeds.
 
 This version supports up to eight members, 12,000 UTF-8 bytes per chat message or document revision, and 16 MiB per seeded object. Mesh requests expire, suppress duplicates, and forward up to four hops and three neighbors per hop. Run `python3 tests/workspace.py` after building for the three-node integration test.
 

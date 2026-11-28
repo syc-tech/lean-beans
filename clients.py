@@ -1,4 +1,5 @@
 """Client lifecycle and the user-owned Lake desktop project."""
+from contextlib import ExitStack
 import errno
 import hashlib
 import json
@@ -32,13 +33,14 @@ def request(url, op, **args):
         raise ValueError("node request failed: "+error.read(4096).decode(errors="replace")) from error
 
 
-def existing(url, user):
+def existing(url, user, policy=None):
     nonce=secrets.token_hex(24)
     try:
         env=request(url,"client-context",nonce=nonce)
         body=env["body"]
         beans.verify_signature(body,env["signature"],user["id"],"beans.client.v1")
-        return body["nonce"]==nonce and body["project"]==str(beans.ROOT)
+        return (body["nonce"]==nonce and body["project"]==str(beans.ROOT) and
+                (policy is None or all(body.get(k) is v for k,v in policy.items())))
     except beans.PEER_ERRORS:
         return False
 
@@ -83,16 +85,39 @@ def start(args,user,server_class,handler,configure):
         if headless or error.errno!=errno.EADDRINUSE:
             raise
         url=f"http://127.0.0.1:{port}"
-        if existing(url,user):
+        if existing(url,user,{"serve_proofs":args.serve_proofs,"sync_sprouts":args.sync_sprouts,"forward":args.forward}):
             open_client(mode,url)
             return
         if args.port is not None:
             raise ValueError("requested port belongs to a different node") from error
         server=server_class((args.bind,0),handler)
-    with server:
+    with server, ExitStack() as children:
         stop=threading.Event()
         try:
             server.terminal_client = mode=="tui" and not headless
+            accounts={user["id"]:server}
+            account_lock=threading.Lock()
+            def account_url(uid):
+                with account_lock:
+                    node=accounts.get(uid)
+                    return f"http://127.0.0.1:{node.server_port}" if node else None
+            server.account_url=account_url
+            def account_node(uid):
+                with account_lock:
+                    if uid in accounts:return accounts[uid]
+                    with beans.database() as db:
+                        selected=db.execute("SELECT * FROM users WHERE id=?",(uid,)).fetchone()
+                    beans.require(selected is not None,"unknown local account")
+                    node=children.enter_context(server_class(("127.0.0.1",0),handler))
+                    node.account_url=account_url
+                    node.account_node=account_node
+                    node.terminal_client=server.terminal_client
+                    configure(node,stop,selected,False)
+                    threading.Thread(target=node.serve_forever,daemon=True).start()
+                    children.callback(node.shutdown)
+                    accounts[uid]=node
+                    return node
+            server.account_node=account_node
             configure(server,stop)
             if headless:
                 server.serve_forever()

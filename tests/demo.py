@@ -32,7 +32,7 @@ def workshop():
             projects[name] = project
             keys[name] = json.loads(cli(project,"status"))["id"]
             log = stack.enter_context((project/"node.log").open("w"))
-            urls[name] = stack.enter_context(server(project,"default",stderr=log))
+            urls[name] = stack.enter_context(server(project,"default",sync_sprouts=True,stderr=log))
             action(urls[name],"publish-profile",name=name,description=role,revision=0)
         for a,b in [("Bea","Ari"),("Ari","Bea"),("Ari","Sam"),("Sam","Ari")]:
             cli(projects[a],"seed",keys[b],urls[b])

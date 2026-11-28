@@ -38,7 +38,7 @@ def test_clients():
         os.close(slave)
         try:
             until(master,b"Bounties & open tasks")
-            os.write(master,b"\n")
+            os.write(master,b"jjjj\n")
             until(master,b"Join sprout")
             os.write(master,b"q")
             until(master,b"Bounties & open tasks")
@@ -58,7 +58,7 @@ def test_clients():
                 os.killpg(proc.pid,signal.SIGTERM)
                 proc.wait()
             os.close(master)
-        with server(project,"default") as url:
+        with server(project,"default",workspace=True) as url:
             row = clients.request(url,"workspace")["identity"]
             with patch.object(beans,"ROOT",project.resolve()):
                 assert clients.existing(url,row)

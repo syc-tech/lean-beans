@@ -13,22 +13,36 @@ class Back(Exception):
 
 def run(call):
     def workspace(screen):
-        ui = Terminal(screen, call) if screen is not None else Console(call)
+        account=None
+        def active(op,**args):
+            if op in ("create","join","append","approve","compact","publish-profile"):
+                return call("stage",_account=account,op_name=op,args=args)
+            return call(op,_account=account,**args)
+        ui = Terminal(screen,active) if screen is not None else Console(active)
+        sections=["Activity","Objects","Requests","Files"]
         while True:
             try:
-                ws = call("workspace")
-                title = "Beans   /   " + (ws["profile"] or ws["identity"])["name"]
-                option = ui.menu(title, ["Sprouts", "Bounties & open tasks", "Note library", "Profiles", "Quit"])
-                if option in (None, 4):
-                    return
-                if option == 0:
-                    ui.capabilities(ws)
-                elif option == 1:
-                    ui.bounties(call("search", text=ui.input("Search by description, goal or sprout"))["items"])
-                elif option == 2:
-                    ui.library()
+                ws = active("workspace")
+                title = "Home   /   " + (ws["profile"] or ws["identity"])["name"]
+                options=sections+["Sprouts","Bounties & open tasks","Personal tasks","Personal notes","Staged changes ("+str(ws["stageCounts"].get("home",0)+ws["stageCounts"].get(ws["personal"],0))+")","Profile","People","Switch account","Quit"]
+                index=ui.menu(title,options)
+                if index is None or options[index]=="Quit":return
+                selected=options[index]
+                if selected in sections:ui.home(ws,selected)
+                elif selected=="Sprouts":ui.capabilities(ws)
+                elif selected=="Bounties & open tasks":
+                    ui.bounties(active("search",text=ui.input("Search by description, goal or sprout"))["items"])
+                elif selected.startswith("Staged changes"):
+                    ui.staging(ws["personal"])
+                elif selected in ("Personal tasks","Personal notes"):
+                    group=next(g for g in ws["groups"] if g["id"]==ws["personal"])
+                    ui.names={p["id"]:p["name"] for p in active("profiles")["items"]}
+                    (ui.tasks if selected=="Personal tasks" else ui.modules)(group,ws)
+                elif selected=="Profile":ui.profile_editor(ws)
+                elif selected=="People":ui.profiles()
                 else:
-                    ui.profiles(ws)
+                    people=ws["accounts"]
+                    account=people[ui.choose("Switch account",[p["name"]+" · "+p["id"][:12] for p in people])]["id"]
             except Back:
                 continue
             except (ValueError, OSError) as error:
@@ -128,26 +142,53 @@ class Terminal:
         idx=self.choose("Bounties", [str(b["reward"])+" credits   "+b.get("description",b["goal"]) for b in items])
         self.view("Bounty", json.dumps(items[idx],indent=2,ensure_ascii=False))
 
-    def library(self):
-        catalog=self.call("notes")
-        local=catalog["project"]
-        published=catalog["published"]
-        idx=self.choose("Notes",local+[n["name"]+" / "+n.get("title",n["path"]) for n in published])
-        if idx<len(local):
-            self.view(local[idx],self.call("project-note",path=local[idx]))
-        else:
-            note=published[idx-len(local)]
-            self.view(note.get("title",note["path"]),self.call("published-note",**note))
+    def staging(self,gid):
+        excluded=set()
+        while True:
+            rows=self.call("staged",gid=gid)
+            labels=[]
+            for r in rows:
+                event=r["args"].get("event")
+                title=r["args"].get("path") or (event.get("title") or event["kind"] if isinstance(event,dict) else r["op"])
+                labels.append(("[ ] " if r["id"] in excluded else "[x] ")+title)
+            selected=[r["id"] for r in rows if r["id"] not in excluded]
+            options=labels+["Stage project file"]+(["Commit selected changes"] if selected else [])
+            index=self.choose("Staged changes",options)
+            if index==len(rows):
+                self.call("stage-file",gid=gid,path=self.input("Project-relative path"))
+            elif index>len(rows):
+                result=self.call("commit",gid=gid,ids=selected)
+                self.view("Committed","Delivery pending" if result["pending"] else "Changes committed.")
+                return
+            else:
+                row=rows[index]
+                self.view(labels[index],row["diff"])
+                choice=self.choose("Staged change",["Back","Toggle selection","Unstage"])
+                if choice==1:excluded.symmetric_difference_update([row["id"]])
+                if choice==2:self.call("unstage",id=row["id"])
 
     def capabilities(self, ws):
         groups=sorted(ws["groups"],key=lambda g:g["name"])
-        idx=self.choose("Sprouts",["Create sprout","Join sprout"]+[g["name"] for g in groups])
+        remote=[g for g in self.call("sprout-directory")["items"] if all(g["id"]!=local["id"] for local in groups)]
+        idx=self.choose("Sprouts",["Create sprout","Join sprout"]+[g["name"] for g in groups]+[g["name"]+" · published" for g in remote])
+        if idx>=len(groups)+2:
+            g=remote[idx-len(groups)-2]
+            options=[n["title"] for n in g["notes"]]+g["tasks"]+[o["title"] for o in g["objects"]]+(["Git repository"] if g["git"] else [])
+            i=self.choose(g["name"],options)
+            if i<len(g["notes"]):self.view(options[i],self.call("published-note",**g["notes"][i]))
+            elif i<len(g["notes"])+len(g["tasks"]):self.bounties(self.call("search",text=options[i][:180])["items"])
+            elif i<len(g["notes"])+len(g["tasks"])+len(g["objects"]):
+                self.view(options[i],g["objects"][i-len(g["notes"])-len(g["tasks"])]["hash"])
+            else:self.view(options[i],"git clone bean://"+g["id"])
+            return
         if idx==0:
             name=self.input("Sprout name")
             ids=self.input("Member fingerprints separated by spaces, or - for just you")
-            gid=self.call("create",name=name,members=[] if ids=="-" else ids.split())
+            self.call("create",name=name,members=[] if ids=="-" else ids.split())
+            return
         elif idx==1:
-            gid=self.call("join",invite=self.input("Invitation"))
+            self.call("join",invite=self.input("Invitation"))
+            return
         else:
             gid=groups[idx-2]["id"]
         profiles=self.call("profiles")["items"]
@@ -155,61 +196,73 @@ class Terminal:
         while True:
             ws=self.call("workspace")
             g=next(g for g in ws["groups"] if g["id"]==gid)
-            choice=self.menu(g["name"],["Notes and modules","Approvals","Seeding","Members and invitation","Sync","Tasks & bounties","Points","History","Object tree","Git repository"])
-            if choice is None:
-                return
+            options=["Notes and modules","Members and invitation","Sync","Tasks & bounties","Points","History","Object tree","Staged changes","Profile"]
+            index=self.menu(g["name"],options)
+            if index is None:return
+            choice=options[index]
             try:
-                if choice==0:
-                    self.modules(g)
-                elif choice==1:
-                    items=[e for e in g["events"] if not e["committed"] and e["kind"]!="chat" and ws["identity"]["id"] not in e["signers"]]
-                    e=items[self.choose("Pending approvals",[e.get("title",e["kind"])+" · "+e["id"][:12] for e in items])]
-                    others=", ".join(self.person(k) for k in g["members"] if k not in e["signers"])
-                    self.view("Review proposal","From "+self.person(e["author"])+"\nAwaiting signatures from "+others+"\n\n"+json.dumps(e,indent=2,ensure_ascii=False))
-                    if self.choose("Inspect Git diff?",["Continue","Show diff"])==1:
-                        patch=self.call("git-diff",gid=gid,event=e["id"])
-                        self.view(patch["commit"],patch["diff"])
-                    if self.choose("Sign this exact proposal?",["Leave pending","Approve and sign"])==1:
-                        self.call("approve",gid=gid,event=e["id"])
-                elif choice==2:
-                    self.seeds(g,ws)
-                elif choice==3:
-                    self.view("Members and invitation",g["invite"]+"\n\n"+"\n".join(g["members"]))
-                elif choice==8:
-                    self.object_tree(g,ws)
-                elif choice==9:
-                    self.repository(g)
-                elif choice==7:
-                    self.history(g)
-                elif choice==6:
-                    self.points(g)
-                elif choice==5:
-                    self.tasks(g,ws)
-                else:
-                    self.view("Sync complete","Unreachable members: "+str(self.call("refresh",gid=gid)))
+                if choice=="Notes and modules":self.modules(g,ws)
+                elif choice=="Profile":
+                    self.profile_editor(ws,g)
+                elif choice=="Members and invitation":self.view(choice,g["invite"]+"\n\n"+"\n".join(g["members"]))
+                elif choice=="Object tree":self.object_tree(g,ws)
+                elif choice=="Staged changes":self.staging(g["id"])
+                elif choice=="History":self.history(g)
+                elif choice=="Points":self.points(g)
+                elif choice=="Tasks & bounties":self.tasks(g,ws)
+                else:self.view("Sync complete","Unreachable members: "+str(self.call("refresh",gid=gid)))
             except Back:
                 continue
 
-    def repository(self,g):
-        changes=[e for e in g["events"] if e["kind"]=="git-change"]
-        self.view("Git remote","bean://"+g["id"]+"\nPush to refs/heads/proposals/<name> for review.")
-        if changes:
-            e=changes[self.choose("Commits",[e["ref"]+" · "+e["commit"][:12] for e in changes])]
-            self.view(e["commit"],self.call("git-diff",gid=g["id"],event=e["id"])["diff"])
-            if e["committed"] and self.choose("Publish this commit and its full Git ancestry?",
-                                               ["Back","Propose public access"])==1:
+    def home(self,ws,section):
+        if section=="Files":
+            paths=list(ws["objects"])
+            path=paths[self.choose("Files",paths)]
+            self.view(path,ws["objects"][path])
+            if self.choose(path,["Back","Share from a sprout"])==1:
+                g=next(g for g in ws["groups"] if g["id"]==ws["personal"])
+                self.call("append",gid=g["id"],event=dict(kind="seed",parents=[g["id"]],title=path,
+                          object=ws["objects"][path],source=ws["identity"]["id"]))
+            return
+        uid=ws["identity"]["id"]
+        rows=[(g,e) for g in ws["groups"] for e in g["events"] if
+              (e["author"]==uid or section=="Activity" and uid in e["signers"]) and
+              (section!="Requests" or e["kind"]=="task")]
+        rows.sort(key=lambda row:row[1].get("tick",0),reverse=True)
+        labels=[g["name"]+" / "+(e.get("title") or e.get("description") or e["kind"]) for g,e in rows]
+        legacy=ws["requests"] if section=="Requests" else []
+        idx=self.choose(section,labels+[r["goal"] for r in legacy])
+        if idx<len(rows):
+            g,e=rows[idx]
+            self.inspect_event(g,e,uid)
+        else:self.view("Request",json.dumps(legacy[idx-len(rows)],indent=2))
+
+    def inspect_event(self,g,e,uid):
+        self.view(e.get("title") or e.get("description") or e["kind"],
+                  json.dumps({k:v for k,v in e.items() if k not in ("key","signers","review")},indent=2,ensure_ascii=False))
+        if not e["committed"] and e["kind"]!="chat" and uid not in e["signers"]:
+            if self.choose("Review change",["Continue","View Git diff"])==1:
+                self.view("Change",self.call("git-diff",gid=g["id"],event=e["id"])["diff"])
+            if self.choose("Apply this change?",["Leave pending","Accept change"])==1:
+                self.call("approve",gid=g["id"],event=e["id"])
+        if e["kind"]=="git-change" and e["committed"]:
+            publication=next((x for x in g["events"] if x["kind"]=="git-public" and x["parents"]==[e["id"]]),None)
+            if publication:self.inspect_event(g,publication,uid)
+            elif self.choose("Publish this commit and its full Git ancestry?",["Back","Propose public access"])==1:
                 self.call("append",gid=g["id"],event=dict(kind="git-public",parents=[e["id"]],commit=e["commit"]))
+        if e["id"] in g["seeding"] and self.choose("Object sharing",["Keep sharing","Request stop seeding"])==1:
+            self.call("append",gid=g["id"],event=dict(kind="unseed",parents=[e["id"]]))
 
     def object_tree(self,g,ws):
-        events={e["id"]:e for e in g["events"] if e["committed"]}
+        events={e["id"]:e for e in g["events"]}
         path=[(g["id"],g["name"])]
         while path:
             here=path[-1][0]
             entries=[]
             for i,e in events.items():
-                if e["kind"]=="reference" and e["parents"][0]==here:
+                if e["kind"]=="reference" and e["committed"] and e["parents"][0]==here:
                     entries.append((e["parents"][1],e["title"]+" → "+e["parents"][1][:12]))
-                elif e["kind"]!="reference" and (here in e["parents"] or here==e.get("module")):
+                elif here in e["parents"] or here==e.get("module"):
                     entries.append((i,e.get("title") or e.get("description") or e["kind"]+" · "+i[:12]))
             actions=["View object","Add named reference","Add typed object"]
             if here==g["id"] or events[here]["kind"]=="task":actions.append("Create subtask")
@@ -219,7 +272,10 @@ class Terminal:
             elif idx>=len(actions):
                 path.append(entries[idx-len(actions)])
             elif idx==0:
-                self.view("Object",json.dumps(events.get(here,{"id":here}),indent=2,ensure_ascii=False))
+                if here!=g["id"]:
+                    self.inspect_event(g,events[here],ws["identity"]["id"])
+                    return
+                self.view("Sprout",here)
             else:
                 if idx==1:
                     choices=[e for e in events.values() if e["kind"]!="reference" and e["id"]!=here]
@@ -270,27 +326,32 @@ class Terminal:
             if n:
                 amounts[member]=n
         self.view("Review allocation",reason+"\n"+json.dumps(amounts,indent=2))
-        if self.choose("Sign this allocation?",["Cancel","Propose and sign"])==1:
+        if self.choose("Award these points?",["Cancel","Propose allocation"])==1:
             self.call("append",gid=g["id"],event=dict(kind="allocation",parents=[g["id"]],
                       amounts=amounts,description=reason))
 
-    def profiles(self,ws):
+    def profiles(self):
         result=self.call("profiles")
         profiles=result["items"]
-        title="Profiles (partial mesh results)" if result["partial"] else "Profiles"
-        choice=self.choose(title,["Edit your public profile"]+
-                           [p["name"]+" · "+p["id"][:12] for p in profiles])
-        if choice:
-            p=profiles[choice-1]
-            self.view(p["name"],p["id"]+"\n\n"+p["description"])
+        if not profiles:
+            self.view("People","No published profiles found.")
             return
-        old=ws["profile"]
-        name=self.input("Public display name").strip()
-        description=self.input("Public description (- for empty)")
+        i=self.choose("Published profiles",[p["name"]+" · "+p["id"][:12] for p in profiles])
+        person=profiles[i]
+        self.view(person["name"],person["id"]+"\n\n"+person["description"])
+
+    def profile_editor(self,ws,g=None):
+        profile=(g["profile"] if g else ws["profile"]) or {}
+        name=g["name"] if g else profile.get("name",ws["identity"]["name"])
+        self.view("Sprout profile" if g else "Your public profile",name+"\n\n"+profile.get("description",""))
+        if self.choose("Profile",["Edit profile","Back"])!=0:return
+        name=self.input("Display name").strip()
+        description=self.input("Description (- for empty)")
         description="" if description=="-" else description
-        self.view("Review public profile",name+"\n\n"+description)
-        if self.choose("Publish signed profile?",["Cancel","Publish"])==1:
-            self.call("publish-profile",name=name,description=description,revision=old["revision"] if old else 0)
+        if g:
+            self.call("append",gid=g["id"],event=dict(kind="profile",parents=[g["id"]],title=name,description=description))
+        else:
+            self.call("publish-profile",name=name,description=description,revision=profile.get("revision",0))
 
     def tasks(self,g,ws):
         tasks=g["tasks"]
@@ -303,10 +364,10 @@ class Terminal:
             return
         if choice==0:
             description=self.input("Description")
-            goal=self.input("Lean goal (Unit for a signature-only task)")
+            goal=self.input("Lean goal (Unit for a receipt task)")
             reward=int(self.input("Reward in credits (0 for a task)"))
             roster=g["members"]
-            indices=self.input("Required signers by number: "+"  ".join(f"{i+1} {self.person(k)}" for i,k in enumerate(roster)))
+            indices=self.input("Reviewers by number: "+"  ".join(f"{i+1} {self.person(k)}" for i,k in enumerate(roster)))
             selected=[int(i) for i in indices.split()]
             if not all(1<=i<=len(roster) for i in selected):
                 raise ValueError("Choose members from the roster")
@@ -314,13 +375,21 @@ class Terminal:
                        required=[roster[i-1] for i in selected],reward=reward)
         else:
             task=tasks[choice-1]
-            self.view(task["description"],json.dumps(task,indent=2))
-            if not task["committed"] or task["closed"]:
+            self.view(task["description"],task["goal"]+"\n"+str(task["reward"])+" credits")
+            if not task["committed"]:
+                self.inspect_event(g,next(e for e in g["events"] if e["id"]==task["id"]),ws["identity"]["id"])
+                return
+            if task["closed"]:
                 return
             options=["Submit proof"]
             if not task["publishing"]:
                 options.append("Propose mesh publication")
-            action=options[self.choose(task["description"],options)]
+            changes=[e for e in g["events"] if e["parents"]==[task["id"]] and e["kind"] in ("proof","publish-task")]
+            idx=self.choose(task["description"],options+[e.get("term","Mesh publication")+" · "+e["id"][:12] for e in changes])
+            if idx>=len(options):
+                self.inspect_event(g,changes[idx-len(options)],ws["identity"]["id"])
+                return
+            action=options[idx]
             event=dict(parents=[task["id"]],kind="publish-task")
             if action=="Submit proof":
                 refs=[e for e in g["events"] if e["kind"]=="reference" and e["committed"] and e["parents"][0]==task["id"]]
@@ -328,23 +397,8 @@ class Terminal:
                 event.update(kind="proof",term=self.input("Lean term"),uses=uses)
         self.call("append",gid=g["id"],event=event)
 
-    def seeds(self,g,ws):
-        items=[e for e in g["events"] if e["id"] in g["seeding"]]
-        idx=self.choose("Seeding",["Propose object"]+[e.get("title","Markdown revision")+" · "+e["id"][:12] for e in items])
-        if idx==0:
-            paths=list(ws["objects"])
-            path=paths[self.choose("Select published object",paths)]
-            event=dict(kind="seed",parents=[g["id"]],source=ws["identity"]["id"],object=ws["objects"][path],title=path)
-        else:
-            e=items[idx-1]
-            self.view("Seed authorization",json.dumps(e,indent=2,ensure_ascii=False))
-            if self.choose("Withdraw this seed?",["Keep seeding","Propose withdrawal"])==0:
-                return
-            event=dict(kind="unseed",parents=[e["id"]])
-        self.call("append",gid=g["id"],event=event)
-
-    def modules(self,g):
-        mods=[e for e in g["events"] if e["kind"]=="module" and e["committed"]]
+    def modules(self,g,ws):
+        mods=[e for e in g["events"] if e["kind"]=="module"]
         idx=self.choose("Notes and modules",["Propose module"]+[m["title"] for m in mods])
         if idx==0:
             fmt=["markdown","chat","package"][self.choose("Module type",["Markdown","Chat","Package"])]
@@ -353,14 +407,17 @@ class Terminal:
                 event["reference"]=self.input("Package URL")
         else:
             m=mods[idx-1]
+            if not m["committed"]:
+                self.inspect_event(g,m,ws["identity"]["id"]);return
             if m["format"]=="package":
                 self.view(m["title"],m["reference"])
                 return
-            items=[e for e in g["events"] if e.get("module")==m["id"] and e["kind"]==m["format"] and e["committed"]]
+            items=[e for e in g["events"] if e.get("module")==m["id"] and e["kind"]==m["format"]]
             choice=self.choose(m["title"],["Write "+("message" if m["format"]=="chat" else "revision")]+[e["text"][:80] for e in items])
             if choice:
-                self.view(m["title"],items[choice-1]["text"])
+                self.inspect_event(g,items[choice-1],ws["identity"]["id"])
                 return
+            items=[e for e in items if e["committed"]]
             parents={p for e in items for p in e["parents"]}
             event=dict(kind=m["format"],module=m["id"],text=self.input("Content"),
                        parents=[e["id"] for e in items if e["id"] not in parents] or [m["id"]])

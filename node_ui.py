@@ -288,7 +288,13 @@ def route(server, envelope, trail, hops):
     user = local_user(server)
     args = body["args"]
     dest = body["destination"]
-    if body["kind"] == "search":
+    if not server.workspace_enabled:
+        # Relay addresses and signature envelopes are transport data. Only full
+        # nodes may dispatch a mesh payload to a local application handler.
+        if dest==uid:
+            return empty
+        result=None
+    elif body["kind"] == "search":
         term = args["text"]
         require(isinstance(term, str) and len(term) <= 180 and dest is None, "invalid search")
         with database() as db:
@@ -298,6 +304,19 @@ def route(server, envelope, trail, hops):
             published = list(islice(task_certificates(db, uid, term), 49))
         result = {"name": user["name"], "items": matches[:48], "tasks": published[:48],
                   "truncated": max(len(matches),len(published)) > 48}
+    elif body["kind"]=="sprout-directory":
+        result=[]
+        with database() as db:
+            notes=registered_notes(db,uid)
+            for gid,raw in db.execute("SELECT gid,state FROM replicas WHERE owner=?",(uid,)):
+                state=json.loads(raw)
+                published=[n for n in notes if n.get("group")==gid]
+                tasks=[t["description"] for t in groups.tasks(gid,state) if t["publication"] and not t["closed"]]
+                git=any(e["body"]["kind"]=="git-public" and groups.committed(state,i) for i,e in state["events"].items())
+                objects=[{"title":b["title"],"hash":b["object"]} for b in groups.active_seeds(state).values()
+                         if b["kind"]=="seed"]
+                if published or tasks or git or objects:
+                    result.append(dict(id=gid,name=state["charter"]["body"]["name"],notes=published,tasks=tasks,git=git,objects=objects))
     elif body["kind"] == "profiles":
         with database() as db:
             result = profile_records(db, uid)
@@ -343,6 +362,9 @@ def route(server, envelope, trail, hops):
         if dest:
             return {"answers": answers, "partial": False}
     peers = peer_list(server)
+    if dest and server.workspace_enabled and getattr(server,"account_url",None):
+        local=server.account_url(dest)
+        if local: peers[dest]=local
     candidates = [k for k in sorted(peers) if k not in trail]
     if dest in candidates:
         candidates = [dest]
@@ -456,13 +478,189 @@ def sync_loop(server, stop):
             print("beans: group sync:", e, file=beans.sys.stderr)
 
 
+DRAFT_OPS = {"create","join","append","approve","publish-profile","compact"}
+
+
+def drafts(db,uid,gid):
+    state=groups.read(db,uid,gid)
+    require(state,"unknown sprout")
+    home=state["charter"]["body"].get("service")=="personal"
+    rows=db.execute("SELECT id,op,args FROM drafts WHERE owner=? AND "
+                    "(json_extract(args,'$.gid')=? OR (? AND json_extract(args,'$.gid') IS NULL)) ORDER BY id",
+                    (uid,gid,home))
+    return [dict(id=r["id"],op=r["op"],args=json.loads(r["args"])) for r in rows]
+
+
+def invitation(args):
+    founder,gid=args["invite"].strip().split("/")
+    require(DIGEST.fullmatch(gid) and DIGEST.fullmatch(founder),"invalid invitation")
+    return founder,gid
+
+
+def stage(db,user,op,args):
+    require(op in DRAFT_OPS and isinstance(args,dict),"unknown staged action")
+    if op=="join":
+        invitation(args)
+    elif op=="create":
+        groups.label(args["name"])
+        roster=args["members"]
+        require(isinstance(roster,list) and all(DIGEST.fullmatch(m) for m in roster)
+                and len(set(roster+[user["id"]]))<=8,"invalid member list")
+    elif op=="publish-profile":
+        profile_fields(args["name"],args["description"])
+    else:
+        state=groups.read(db,user["id"],args["gid"])
+        require(state,"unknown sprout")
+        if op=="append":
+            groups.prepare_event(state,user,args["gid"],args["event"])
+        if op=="approve":
+            eid=args["event"]
+            require(eid in state["events"] or (state.get("candidate") and
+                    eid==groups.hashed(state["candidate"]["proposal"])),"unknown proposal")
+    db.execute("INSERT OR IGNORE INTO drafts(owner,op,args) VALUES(?,?,?)",
+               (user["id"],op,pack(args).decode()))
+
+
+def draft_preview(server,user,row):
+    op,args=row["op"],row["args"]
+    before={}
+    after={"action.json":json.dumps(args,indent=2,sort_keys=True)+"\n"}
+    if op=="publish-profile":
+        with database() as db:
+            old=local_profile(db,user["id"])
+        if old:
+            before["profile.json"]=json.dumps({k:old[k] for k in ("name","description")},indent=2,sort_keys=True)+"\n"
+        after={"profile.json":json.dumps({k:args[k] for k in ("name","description")},indent=2,sort_keys=True)+"\n"}
+    if op=="approve":
+        with database() as db:
+            state=groups.read(db,user["id"],args["gid"])
+        if args["event"] in state["events"]:
+            return api(server,"git-diff",args)["diff"]
+    if op=="append":
+        event=args["event"]
+        with database() as db:
+            state=groups.read(db,user["id"],args["gid"])
+        parent=state["events"].get(event["parents"][0],{}).get("body",{})
+        for field,path in (("text","content.md"),("goal","goal.lean"),("term","proof.lean")):
+            if field in event:
+                after[path]=event[field]
+                if field in parent:before[path]=parent[field]
+    return sprout_git.draft_diff(before,after)
+
+
+def selected_drafts(db,uid,ids,scope):
+    require(isinstance(ids,list) and ids and all(type(i) is int for i in ids),"select changes to commit")
+    selection=set(ids)
+    rows=[r for r in drafts(db,uid,scope) if r["id"] in selection]
+    require(len(rows)==len(ids),"staging changed; review the current changes")
+    return rows
+
+
+def commit_drafts(server,user,ids,scope):
+    uid=user["id"]
+    with database() as db:
+        rows=selected_drafts(db,uid,ids,scope)
+    joins={}
+    for row in rows:
+        if row["op"]=="join":
+            founder,gid=invitation(row["args"])
+            parts=replication.exchange(server,user,gid,founder,query,fetch_join=True)
+            require(parts,"founder unavailable")
+            joins[row["id"]]=parts
+    touched=set()
+    with beans.transaction() as db:
+        require(selected_drafts(db,uid,ids,scope)==rows,"staging changed; review the current changes")
+        files=[r["args"] for r in rows if r["op"]=="file"]
+        if files:
+            event=sprout_git.prepare_files(groups.read(db,uid,scope),scope,files)
+            groups.append(user,scope,event)
+            touched.add(scope)
+        for row in rows:
+            op,args=row["op"],row["args"]
+            gid=args.get("gid")
+            if op=="file":continue
+            if op=="join":
+                _,gid=invitation(args)
+                for part in joins[row["id"]]:groups.merge(db,user,gid,part,joining=True)
+            else:
+                result=api(server,op,args)
+                if op=="create":gid=result
+            if gid:touched.add(gid)
+        db.executemany("DELETE FROM drafts WHERE owner=? AND id=?",[(uid,i) for i in ids])
+    pending=set()
+    for gid in touched:
+        try:
+            pending.update(synchronize(server,user,gid))
+        except PEER_ERRORS:
+            pending.add(gid)
+    return {"pending":sorted(pending)}
+
+
 def api(server, op, args):
     user = local_user(server)
     uid = user["id"]
+    if op=="sprout-directory":
+        answers,partial=query(server,user,op,{})
+        entries={}
+        for peer,page in answers.items():
+            for item in page:
+                gid=item["id"]
+                require(DIGEST.fullmatch(gid),"invalid published sprout")
+                entry=entries.setdefault(gid,dict(id=gid,name=item["name"],notes={},tasks=set(),git=False,objects={}))
+                entry["git"] |= item["git"]
+                entry["tasks"].update(item["tasks"])
+                for obj in item.get("objects",[]):
+                    entry["objects"][obj["hash"]]=obj
+                for note in item["notes"]:
+                    if note["group"]==gid and note["path"].startswith("cap-seeds/"+gid+"/"):
+                        entry["notes"][note["path"]]=dict(note,owner=peer)
+        return {"items":[dict(e,notes=list(e["notes"].values()),tasks=sorted(e["tasks"]),objects=list(e["objects"].values())) for e in entries.values()],
+                "partial":partial}
+    if op=="stage-file":
+        gid=args["gid"]
+        path=beans.file_name(args["path"])
+        src=beans.ROOT/path
+        require(src.resolve()==src and src.is_file(),"expected a regular project file")
+        with src.open("rb") as stream:data=stream.read(sprout_git.MAX_PACK+1)
+        require(len(data)<=sprout_git.MAX_PACK,"file exceeds the 1 MiB proposal limit")
+        item=dict(gid=gid,path=path,data=base64.b64encode(data).decode())
+        with database(True) as db:
+            state=groups.read(db,uid,gid)
+            require(state and groups.committed(state,gid),"join an approved sprout first")
+            sprout_git.prepare_files(state,gid,[item],stage=True)
+            db.execute("DELETE FROM drafts WHERE owner=? AND op='file' AND json_extract(args,'$.gid')=? AND json_extract(args,'$.path')=?",(uid,gid,path))
+            db.execute("INSERT INTO drafts(owner,op,args) VALUES(?,?,?)",(uid,"file",pack(item).decode()))
+        return True
+    if op=="stage":
+        with database(True) as db:stage(db,user,args["op_name"],args["args"])
+        return True
+    if op=="unstage":
+        with database(True) as db:db.execute("DELETE FROM drafts WHERE owner=? AND id=?",(uid,args["id"]))
+        return True
+    if op=="staged":
+        scope=args.get("gid")
+        with database(not scope) as db:
+            scope=scope or groups.service_group(db,user,"personal")
+            rows=drafts(db,uid,scope)
+        result=[]
+        for row in rows:
+            if row["op"]=="file":
+                with database() as db:state=groups.read(db,uid,scope)
+                try:diff=sprout_git.prepare_files(state,scope,[row["args"]],preview_only=True)
+                except ValueError as err:diff=str(err)
+                result.append(dict(row,args={"path":row["args"]["path"],"gid":scope},diff=diff))
+            else:result.append(dict(row,diff=draft_preview(server,user,row)))
+        return result
+    if op=="commit":
+        with database(True) as db:
+            personal=groups.service_group(db,user,"personal") if not args.get("gid") else None
+        return commit_drafts(server,user,args["ids"],args.get("gid") or personal)
     if op == "client-context":
         nonce = args["nonce"]
         require(isinstance(nonce,str) and len(nonce)==48, "invalid client challenge")
-        return signed(user, "beans.client.v1", {"key":user["pub"],"project":str(beans.ROOT),"nonce":nonce})
+        return signed(user, "beans.client.v1", {"key":user["pub"],"project":str(beans.ROOT),"nonce":nonce,
+                                                  "serve_proofs":server.serve_proofs,"sync_sprouts":server.sync_sprouts,
+                                                  "forward":server.forward_proofs})
     if op == "publish-profile":
         return publish_profile(user,args)
     if op == "profiles":
@@ -494,14 +692,20 @@ def api(server, op, args):
             states = [json.loads(r[0]) for r in db.execute("SELECT state FROM replicas WHERE owner=?", (uid,))]
             services = {s["charter"]["body"].get("service") for s in states}
             request_services = {"proof-requests"} if proof_rows(db, uid, "open") else set()
-            for service in (request_services | set(CAPS) | {h["name"] for h in handlers}) - services:
+            for service in (request_services | {"personal"} | set(server.capabilities) | {h["name"] for h in handlers}) - services:
                 groups.service_group(db, user, service)
             replicas = [groups.summary(gid, json.loads(raw)) for gid, raw in
                         db.execute("SELECT gid,state FROM replicas WHERE owner=?", (uid,))]
             for g in replicas:
+                g["remote"]="bean://"+g["id"]
                 g["cache_enabled"]=bool(db.execute("SELECT 1 FROM history_settings WHERE owner=? AND gid=?",(uid,g["id"])).fetchone())
-            return {"profile": local_profile(db,uid), "identity": {"id": uid, "name": user["name"]}, "peers": peer_list(server),
-                    "capabilities": CAPS, "handlers": [o["body"] for o in proof_rows(db, uid, "handlers")],
+            accounts=[{"id":r["id"],"name":(local_profile(db,r["id"]) or r)["name"]}
+                      for r in db.execute("SELECT id,name FROM users ORDER BY name")]
+            counts={scope or "home":n for scope,n in db.execute(
+                "SELECT json_extract(args,'$.gid'),count(*) FROM drafts WHERE owner=? GROUP BY 1",(uid,))}
+            return {"personal":next(g["id"] for g in replicas if g["service"]=="personal"),
+                    "stageCounts":counts,"staged":sum(counts.values()),"accounts":accounts,"profile": local_profile(db,uid), "identity": {"id": uid, "name": user["name"]}, "peers": peer_list(server),
+                    "capabilities": server.capabilities, "handlers": [o["body"] for o in proof_rows(db, uid, "handlers")],
                     "requests": [dict(o["body"], id=digest(pack(o)), owner=user["name"]) for o in proof_rows(db, uid, "open")],
                     "groups": replicas, "objects": beans.files(db, uid)}
     if op == "search":
@@ -632,7 +836,9 @@ def handle(handler, post):
         if relay:
             result = route(server, msg["request"], msg["trail"], msg["hops"])
         else:
-            result = api(server, handler.path[len("/node/ui/"):], msg)
+            account=msg.pop("_account",None)
+            target=server.account_node(account) if account else server
+            result = api(target, handler.path[len("/node/ui/"):], msg)
         send(handler, 200, pack(result), "application/json")
     except PEER_ERRORS as e:
         send(handler, 400, pack({"error": str(e)}), "application/json")

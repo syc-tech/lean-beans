@@ -62,6 +62,12 @@ def parents_valid(state, body, gid, *, signing=False, certified_task=False):
                 and len(parents)==1 and committed(state,parents[0]),"invalid Git proposal")
         sprout_git.validate(state,gid,body,signing)
         return
+    if kind == "profile":
+        require(body.get("review")=="explicit-v1" and set(body)<=fields|{"review","title","description"}
+                and parents==[gid] and committed(state,gid),"invalid sprout profile")
+        label(body["title"],80)
+        require(isinstance(body["description"],str) and len(body["description"])<=2000,"invalid description")
+        return
     if kind == "allocation":
         require(body.get("review") == "explicit-v1" and parents == [gid] and committed(state, gid)
                 and set(body) <= fields | {"review", "amounts", "description"}, "invalid point allocation")
@@ -312,23 +318,28 @@ def create(user, name, members):
     return gid
 
 
+def prepare_event(replica,user,gid,fields):
+    # Construct signed author and group fields locally.
+    allowed = {"kind", "format", "title", "reference", "module", "text", "parents", "capability", "object", "source", "publish"}
+    allowed.update(("description", "goal", "required", "reward", "term", "amounts","uses","ref","commit","base","pack"))
+    if fields.get("kind") == "task":
+        fields = dict(fields, env=bounties.checker()[1])
+        allowed.add("env")
+    require(set(fields) <= allowed, "unexpected event fields")
+    if fields["kind"] != "chat":
+        fields = dict(fields, review="explicit-v1")
+    history.can_extend(replica,user["id"],fields["parents"]+fields.get("uses",[]))
+    fields=dict(fields,**history.position(replica,user))
+    parents_valid(replica, fields, gid,signing=user["id"])
+    require(not other_paid_proof(replica, fields), "this bounty is already paid")
+    return fields
+
+
 def append(user, gid, fields):
     with database(True) as db:
         replica = read(db, user["id"], gid)
         require(replica, "unknown group")
-        # Construct signed author and group fields locally.
-        allowed = {"kind", "format", "title", "reference", "module", "text", "parents", "capability", "object", "source", "publish"}
-        allowed.update(("description", "goal", "required", "reward", "term", "amounts","uses","ref","commit","base","pack"))
-        if fields.get("kind") == "task":
-            fields = dict(fields, env=bounties.checker()[1])
-            allowed.add("env")
-        require(set(fields) <= allowed, "unexpected event fields")
-        if fields["kind"] != "chat":
-            fields = dict(fields, review="explicit-v1")
-        history.can_extend(replica,user["id"],fields["parents"]+fields.get("uses",[]))
-        fields=dict(fields,**history.position(replica,user))
-        parents_valid(replica, fields, gid,signing=user["id"])
-        require(not other_paid_proof(replica, fields), "this bounty is already paid")
+        fields=prepare_event(replica,user,gid,fields)
         event = sign(user, "event", group=gid, nonce=secrets.token_hex(16), **fields)
         eid = hashed(event)
         merge(db, user, gid, {"charter": replica["charter"], "events": {eid: event}, "votes": {}}, approval=eid)
@@ -397,7 +408,9 @@ def summary(gid, state):
     header = state["charter"]["body"]
     events = [{**event["body"], "author": identity_id(event["body"]["key"]), "id": eid, "committed": committed(state, eid), "votes": len(state["votes"][eid]), "signers": sorted(state["votes"][eid])} for eid, event in state["events"].items()]
     group_tasks = list(tasks(gid,state))
-    return {"id": gid, "retention":history.retention(state), "tasks": group_tasks, "points": point_ledger(state,group_tasks), "service": header.get("service"), "seeding": list(active_seeds(state)), "name": header["name"], "members": header["members"],
+    profile=max((e for e in events if e["kind"]=="profile" and e["committed"]),
+                key=lambda e:(e.get("tick",0),e["id"]),default=None)
+    return {"id": gid, "profile":profile, "retention":history.retention(state), "tasks": group_tasks, "points": point_ledger(state,group_tasks), "service": header.get("service"), "seeding": list(active_seeds(state)), "name": profile["title"] if profile else header["name"], "members": header["members"],
             "invite": identity_id(header["key"]) + "/" + gid, "committed": committed(state, gid),
             "votes": len(state["votes"][gid]), "events": [{k:v for k,v in e.items() if k!="pack"} for e in events]}
 

@@ -1,7 +1,7 @@
 "use strict";
 const $ = s => document.querySelector(s);
 const view = $("#view");
-let ws, tab = "caps", groupId, moduleId, lastQuery = "", version = 0;
+let ws, tab = "home", groupId, moduleId, lastQuery = "", version = 0;
 const node = (tag, text, cls) => {
   const e = document.createElement(tag);
   if (text !== undefined) e.textContent = text;
@@ -15,6 +15,7 @@ function button(p,text,fn,cls) {
   return b;
 }
 const short = id => id.slice(0,12);
+const account=sessionStorage.getItem("beans-account");
 const memberNames=new Map();
 function labelMember(el){
   const id=el.dataset.member, name=memberNames.get(id);
@@ -39,7 +40,8 @@ function waiting(p,g,e,action){
 }
 const notice = msg => {$("#notice").textContent=msg;};
 async function api(op, data={}) {
-  const res=await fetch("/node/ui/"+op,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
+  if(["append","approve","create","join","compact","publish-profile"].includes(op)){data={op_name:op,args:data};op="stage";}
+  const res=await fetch("/node/ui/"+op,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({...data,_account:account})});
   const value=await res.json(); if(!res.ok) throw Error(value.error || "Request failed"); return value;
 }
 function field(p, label, tag="input", value="") {
@@ -72,7 +74,7 @@ function cards(p,items,empty){
     add(a,"p",b.owner+(b.kind==="task"?(b.publication?" · Published":" · Sprout only"):" · "+b.fee+" referral credits"),"meta");
     if(b.sprout && ws.groups.some(g=>g.id===b.sprout))button(a,"Open sprout",()=>{tab="caps";groupId=b.sprout;moduleId=null;capabilitySection="tasks";draw();},"link");
     const d=fold(a,"Request details");add(d,"code",b.id);add(d,"p",b.env,"meta");
-    if(b.kind==="task"){add(d,"pre",b.goal);members(add(d,"p","Required signatures: ","wrap"),b.required);}
+    if(b.kind==="task"){add(d,"pre",b.goal);members(add(d,"p","Reviewers: ","wrap"),b.required);}
     if(b.domain!=null)add(d,"pre",b.arg+" : "+b.domain);}
 }
 async function search(){
@@ -85,28 +87,23 @@ async function search(){
       box.replaceChildren();cards(box,r.items,"No matching open tasks or bounties.");}catch(e){if(v===version)meta.textContent=e.message;}}
   f.onsubmit=e=>{e.preventDefault();run();};await run();
 }
-async function library(){
-  const v=version;
-  const catalog=await api("notes");if(version!==v)return;
-  view.replaceChildren();
-  button(view,"Back to sprouts",draw,"link");add(view,"h1","Note library");
-  for(const path of catalog.project){
-    const entry=add(view,"article");button(entry,path,async()=>{
-      const text=await api("project-note",{path});noteReader(path,text,"Project file");
-    },"link");add(entry,"p","Project file","meta");
+async function publicSprouts(container){
+  const result=await api("sprout-directory");
+  if(!container.isConnected)return;
+  for(const g of result.items.filter(g=>!ws.groups.some(local=>local.id===g.id))){
+    const a=add(container,"article");
+    button(a,g.name,()=>{
+      version++;view.replaceChildren();button(view,"All sprouts",draw,"link");add(view,"h1",g.name);
+      for(const n of g.notes)button(add(view,"article"),n.title,async()=>{
+        const text=await api("published-note",n);
+        view.replaceChildren();button(view,"All sprouts",draw,"link");add(view,"h1",n.title);markdown(view,text);
+      },"link");
+      for(const task of g.tasks)button(add(view,"article"),task,()=>{tab="search";lastQuery=task.slice(0,180);draw();},"link");
+      for(const obj of g.objects){const card=add(view,"article");add(card,"strong",obj.title);add(card,"p",obj.hash,"meta wrap");}
+      if(g.git)add(view,"pre","git clone bean://"+g.id);
+    },"link");add(a,"p","Published by peers","meta");
   }
-  const seen=new Set();
-  for(const n of catalog.published){
-    const key=n.group?n.path:n.owner+"/"+n.path;
-    if(seen.has(key))continue;seen.add(key);
-    const a=add(view,"article");button(a,n.title||n.path,async()=>{
-      const text=await api("published-note",n);noteReader(n.title||n.path,text,n.capability||n.name);
-    },"link");add(a,"p",n.capability||n.name,"meta");
-  }
-  if(catalog.partial)add(view,"p","Some peers could not be searched.","meta");
-}
-function noteReader(title,text,scope){
-  version++;view.replaceChildren();button(view,"Note library",library,"link");add(view,"h1",title);add(view,"p",scope,"meta");markdown(view,text);
+  if(result.partial)add(container,"p","Some peers could not be reached.","meta");
 }
 async function openGroupModule(g,m){
   const v=version;notice("Fetching group updates…");const missing=await api("refresh",{gid:g.id});if(version!==v)return;
@@ -116,30 +113,34 @@ async function openGroupModule(g,m){
 function pendingReviews(workspace){
   return workspace.groups.flatMap(g=>g.events.filter(e=>e.kind!=="chat"&&!(e.kind==="proof"&&g.tasks.some(t=>t.id===e.parents[0]&&t.closed&&t.reward))&&!e.committed&&!e.signers.includes(workspace.identity.id)).map(e=>({g,e})));
 }
-function reviewPage(group){
-  add(view,"h2","Approvals");const proposals=pendingReviews(ws).filter(({g})=>g.id===group.id);
-  if(!proposals.length)add(view,"p","No changes are waiting for your signature.","empty");
-  for(const {g,e} of proposals){
-    const module=g.events.find(m=>m.id===e.module);
-    const a=add(view,"article");add(a,"h2",e.description||g.tasks.find(t=>t.id===e.parents[0])?.description||e.title||module?.title||(e.kind==="unseed"?"Stop seeding":"Group change"));
-    add(a,"p",g.name+" · "+(e.format||e.kind)+" · "+status(g,e),"meta");
-    if(e.capability)add(a,"p","Associated capability: "+g.events.find(c=>c.id===e.capability)?.title);
-    if(e.kind==="publish-task")add(a,"p","Signing allows this task to appear in public mesh searches.");
-    if(e.kind==="allocation")showAmounts(a,e.amounts);
-    if(e.term){const line=add(a,"p","Your signature is needed on the proof from ");member(line,e.author);add(a,"pre",e.term);}
-    if(e.object)add(a,"pre",e.title+" · "+e.object+" · source "+e.source);
-    if(e.publish)add(a,"p","This revision will be published to peers.");
-    if(e.kind==="unseed")add(a,"p","Stop seeding "+short(e.parents[0]));
-    if(e.reference)add(a,"p",e.reference);if(e.text!==undefined)markdown(a,e.text);
-    if(e.kind==="git-public")add(a,"p","Approving publishes this commit and its complete reachable Git history to anyone who knows the sprout ID.");
-    if(e.kind==="git-change")add(a,"p",e.ref+" → main · "+e.commit,"wrap");
-    const diff=fold(a,"Review Git diff");
-    diff.ontoggle=async()=>{if(diff.open && !diff.querySelector("pre")){
-      try{const result=await api("git-diff",{gid:g.id,event:e.id});add(diff,"pre",result.commit+"\n"+result.diff);}
-      catch(error){notice(error.message);}
-    }};
-    const details=fold(a,"Review signed proposal");add(details,"pre",JSON.stringify(e,null,2));
-    button(a,"Approve and sign",async()=>{await api("approve",{gid:g.id,event:e.id});await refresh();notice("Approval recorded. The node will replicate your signature.");},"primary");
+const acceptLabels={task:"Accept task","publish-task":"Publish bounty",proof:"Accept proof",module:"Add module",
+  markdown:"Accept revision",capability:"Accept revision",reference:"Add reference",binding:"Add object",
+  "git-change":"Merge commit","git-public":"Publish commit",allocation:"Award points",seed:"Start seeding",unseed:"Stop seeding"};
+function objectActions(p,g,e){
+  if(!e||e.committed||e.kind==="chat"||e.signers.includes(ws.identity.id))return;
+  if(e.kind==="proof"&&g.tasks.some(t=>t.closed&&t.reward&&t.id===e.parents[0]))return;
+  if(e.publish||e.kind==="publish-task")add(p,"p","This makes the content available to peers.","meta");
+  if(e.kind==="git-public")add(p,"p","This publishes the commit and its reachable Git history.","meta");
+  const d=fold(p,"Review change");
+  d.ontoggle=async()=>{if(d.open&&!d.querySelector("pre")){
+    try{const r=await api("git-diff",{gid:g.id,event:e.id});add(d,"pre",r.diff);}catch(err){notice(err.message);}
+  }};
+  button(p,acceptLabels[e.kind]||"Accept change",async()=>{await api("approve",{gid:g.id,event:e.id});await refresh();},"primary");
+}
+function seedActions(p,g,e){
+  if(!e?.committed)return;
+  if(g.seeding.includes(e.id)){
+    const path="cap-seeds/"+g.id+"/"+e.id+"/"+(e.kind==="seed"?"object":"note.md");
+    add(p,"p",ws.objects[path]?"Serving from this sprout":"Waiting for object bytes","meta");
+    const stop=g.events.find(x=>x.kind==="unseed"&&x.parents[0]===e.id);
+    if(stop)objectActions(p,g,stop);
+    else button(p,"Request stop seeding",()=>append(g,{kind:"unseed",parents:[e.id]}));
+  }else if(e.kind==="seed"){
+    button(p,"Seed again",()=>append(g,{kind:"seed",parents:[g.id],title:e.title,source:e.source,object:e.object}));
+  }else if(e.kind==="markdown"){
+    const d=fold(p,"Share this revision");
+    add(d,"p","Publish this text to peers when every member agrees.");
+    button(d,"Publish and seed",()=>append(g,{kind:"markdown",module:e.module,text:e.text,parents:[e.id],publish:true}));
   }
 }
 function updateBadge(snapshot){
@@ -148,36 +149,32 @@ function updateBadge(snapshot){
   button.textContent="Sprouts"+(n?" ("+n+")":"");
 }
 
-function groupForms(){
-  const create=fold(view,"Create a sprout");const f=form(create,"",async()=>{
-    groupId=await api("create",{name:name.value,members:members.value.trim().split(/\s+/).filter(Boolean)});
-    moduleId=null;capabilitySection="members";await refresh();});const name=field(f,"Sprout name");name.required=true;
-  const members=field(f,"Invited member fingerprints (one per line)","textarea");submit(f,"Create sprout");
-  const join=fold(view,"Join a sprout");const j=form(join,"",async()=>{
-    groupId=await api("join",{invite:invite.value});moduleId=null;await refresh();});const invite=field(j,"Invitation");invite.required=true;submit(j,"Join sprout");
+function sproutForm(mode){
+  version++;view.replaceChildren();button(view,"Back to sprouts",draw,"link");
+  add(view,"h1",mode==="create"?"Create a sprout":"Join a sprout");
+  if(mode==="create"){
+    const f=form(view,"",async()=>{await api("create",{name:name.value,members:members.value.trim().split(/\s+/).filter(Boolean)});await stagedNotice();});
+    const name=field(f,"Sprout name");name.required=true;
+    const members=field(f,"Invited member fingerprints (one per line)","textarea");submit(f,"Stage new sprout");
+  }else{
+    const f=form(view,"",async()=>{await api("join",{invite:invite.value});await stagedNotice();});
+    const invite=field(f,"Invitation");invite.required=true;submit(f,"Stage membership");
+  }
 }
+async function stagedNotice(){await refresh();notice("Change staged for commit.");}
 function groupList(){
-  add(view,"h1","Sprouts");groupForms();
-  button(view,"Browse project and published notes",library,"link");
+  add(view,"h1","Sprouts");const actions=add(view,"div",undefined,"section-tabs");
+  button(actions,"Create a sprout",()=>sproutForm("create"));button(actions,"Join a sprout",()=>sproutForm("join"));
   for(const g of [...ws.groups].sort((a,b)=>a.name.localeCompare(b.name))){
-    const a=add(view,"article");button(a,g.name,async()=>{groupId=g.id;moduleId=null;capabilitySection="modules";await refresh();},"link");
+    const a=add(view,"article");button(a,g.name,async()=>{groupId=g.id;moduleId=null;capabilitySection="activity";await refresh();},"link");
     const count=pendingReviews(ws).filter(r=>r.g.id===g.id).length;
     add(a,"p",g.members.length+" members · "+g.events.filter(e=>e.format==="markdown"&&e.committed).length+
       " note sub-capabilities · "+g.seeding.length+" seed authorizations"+(count?" · "+count+" to approve":""),"meta");
   }
+  const published=add(view,"div");publicSprouts(published).catch(e=>{if(published.isConnected)notice(e.message);});
 }
-async function append(g,event){await api("append",{gid:g.id,event}); await refresh();notice("Event stored. The group view shows its signature count.");}
-function seedPolicy(g){
-  add(view,"h2","Seeding");
-  if(!g.seeding.length)add(view,"p","No objects are currently authorized for seeding.","meta");
-  for(const eid of g.seeding){
-    const e=g.events.find(x=>x.id===eid), mod=g.events.find(x=>x.id===e.module);
-    const path="cap-seeds/"+g.id+"/"+eid+"/"+(e.kind==="seed"?"object":"note.md");
-    const a=add(view,"article");add(a,"strong",e.title||mod?.title||"Published note");
-    add(a,"p",ws.objects[path]?"Serving · "+short(ws.objects[path]):"Waiting for object bytes","meta");
-    if(!g.events.some(x=>x.kind==="unseed"&&x.parents.includes(eid)))
-      button(a,"Propose withdrawal",()=>append(g,{kind:"unseed",parents:[eid]}));
-  }
+async function append(g,event){await api("append",{gid:g.id,event}); await stagedNotice();}
+function seedForm(g){
   if(!g.committed)return;
   const f=form(fold(view,"Propose an object to seed"),"",()=>append(g,{kind:"seed",title:title.value,
     source:source.value,object:hash.value,parents:[g.id]}));
@@ -186,7 +183,7 @@ function seedPolicy(g){
   const title=field(f,"Object name"),hash=field(f,"SHA-256 digest"),source=field(f,"Source peer fingerprint","input",ws.identity.id);
   for(const el of [title,hash,source])el.required=true;
   pick.onchange=()=>{if(pick.value){title.value=pick.value;hash.value=ws.objects[pick.value];source.value=ws.identity.id;}};
-  submit(f,"Propose and sign");
+  submit(f,"Share object");
 }
 let capabilitySection="modules";
 function taskForm(g,parent){
@@ -196,7 +193,7 @@ function taskForm(g,parent){
     const desc=field(f,"Description","textarea");desc.required=true;
     const goal=field(f,"Lean goal","input","Unit");goal.required=true;
     const reward=field(f,"Reward in credits (0 for a task)","input","0");reward.type="number";reward.min=0;
-    const signers=add(f,"fieldset");add(signers,"legend","Members required to sign the proof");
+    const signers=add(f,"fieldset");add(signers,"legend","Proof reviewers");
     const checks=g.members.map(id=>{const l=add(signers,"label",undefined,"check");const c=add(l,"input");
       c.type="checkbox";c.value=id;c.checked=id===ws.identity.id;member(l,id);return c;});
     submit(f,"Propose task");
@@ -208,30 +205,30 @@ function taskPage(g){
     const a=add(view,"article");add(a,"h3",t.description);
     add(a,"p",(t.closed?"Completed":t.committed?"Open":"Awaiting task approval")+" · "+t.reward+" credits · "+
       (t.publication?"Published":t.publishing?"Publication pending":"Sprout only"),"meta");
-    add(a,"pre",t.goal);members(add(a,"p","Required signatures: ","wrap"),t.required);
-    if(!t.committed)waiting(a,g,g.events.find(e=>e.id===t.id),"approve this task");
+    add(a,"pre",t.goal);members(add(a,"p","Reviewers: ","wrap"),t.required);
+    if(!t.committed){const e=g.events.find(e=>e.id===t.id);waiting(a,g,e,"accept this task");objectActions(a,g,e);}
     const publication=g.events.find(e=>e.kind==="publish-task"&&e.parents[0]===t.id);
-    if(publication&&!t.publication)waiting(a,g,publication,"approve publication");
+    if(publication&&!t.publication){waiting(a,g,publication,"approve publication");objectActions(a,g,publication);}
     if(!t.closed&&t.committed){
       if(!t.publishing)button(a,"Propose mesh publication",()=>append(g,{kind:"publish-task",parents:[t.id]}));
       const refs=g.events.filter(e=>e.kind==="reference"&&e.parents[0]===t.id&&e.committed &&
         g.events.some(target=>target.id===e.parents[1]&&["proof","binding","task"].includes(target.kind)));
       const f=form(fold(a,"Submit a proof"),"",()=>append(g,{kind:"proof",parents:[t.id],term:term.value,uses:checks.filter(c=>c.checked).map(c=>c.value)}));
       const checks=refs.map(ref=>{const l=add(f,"label",ref.title,"check");const c=add(l,"input");c.type="checkbox";c.value=ref.id;return c;});
-      const term=field(f,"Lean term","textarea");term.required=true;submit(f,"Check and sign submission");
+      const term=field(f,"Lean term","textarea");term.required=true;submit(f,"Submit proof");
     }
     const payout=g.points.entries.find(entry=>entry.kind==="bounty"&&entry.id===t.id);
     if(payout)showAmounts(a,payout.amounts,"Paid");
     for(const id of t.proofs){
       const e=g.events.find(x=>x.id===id);add(a,"pre",e.term);
-      add(a,"p",t.required.filter(key=>e.signers.includes(key)).length+"/"+t.required.length+" required signatures · "+status(g,e),"meta");
+      add(a,"p",t.required.filter(key=>e.signers.includes(key)).length+"/"+t.required.length+" reviews · "+status(g,e),"meta");
       if(!t.closed && !e.committed){
         const needed=t.required.filter(key=>!e.signers.includes(key));
-        if(needed.length){const line=add(a,"p","Waiting for ");members(line,needed);line.append(" to sign the proof from ");member(line,e.author);}
+        if(needed.length){const line=add(a,"p","Waiting for ");members(line,needed);line.append(" to accept the proof from ");member(line,e.author);}
         else waiting(a,g,e,"replicate this proof");
       }
       if(!t.closed && !e.committed && t.required.includes(ws.identity.id) && !e.signers.includes(ws.identity.id))
-        button(a,"Sign this proof",async()=>{await api("approve",{gid:g.id,event:id});await refresh();});
+        button(a,"Accept proof",async()=>{await api("approve",{gid:g.id,event:id});await refresh();});
     }
   }
   const requests=ws.requests.filter(b=>b.sprout===g.id||(!b.sprout&&g.service==="proof-requests"));
@@ -260,7 +257,7 @@ function pointsPage(g){
       return append(g,{kind:"allocation",parents:[g.id],description:reason.value,amounts});
     });
     const reason=field(f,"Reason for the award");reason.required=true;reason.maxLength=1000;
-    add(f,"p","Enter new points for each recipient. All members must sign this allocation.");
+    add(f,"p","Enter new points for each recipient. All members review this allocation.");
     const inputs=g.members.map(id=>{const input=field(f,"");member(input.parentElement,id);input.type="number";input.min=0;
       input.max=Number.MAX_SAFE_INTEGER;input.step=1;return [id,input];});
     submit(f,"Propose allocation");
@@ -288,16 +285,16 @@ function historyPage(g){
     const link=document.createElement("a");link.href=url;link.download="beans-history-"+cache.checksum+".json";
     link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
   });
-  add(view,"p","Each member signs the checkpoint. Active work and linked objects stay available. Delivered chat and completed work share a rolling window of 300 historical events.");
+  add(view,"p","Each member verifies the checkpoint. Active work and linked objects stay available. Delivered chat and completed work share a rolling window of 300 historical events.");
   button(view,g.cache_enabled?"Stop caching discharged content":"Keep a private cache of discharged content",async()=>{
     await api("history-settings",{gid:g.id,enabled:!g.cache_enabled});await refresh();
   });
   if(r.pending){
-    const proposal=r.pending;add(view,"p","Proposed checkpoint · keep "+proposal.keep+" recent historical events · "+proposal.signers.length+"/"+g.members.length+" signatures");
+    const proposal=r.pending;add(view,"p","Proposed checkpoint · keep "+proposal.keep+" recent historical events · "+proposal.signers.length+"/"+g.members.length+" members");
     if(!proposal.signers.includes(ws.identity.id))button(view,"Approve checkpoint",async()=>{await api("approve",{gid:g.id,event:proposal.id});await refresh();});
   }
   if(!r.pending&&g.invite.startsWith(ws.identity.id+"/"))button(view,"Discharge eligible history now",async()=>{
-    await api("compact",{gid:g.id});await refresh();notice("Checkpoint requested. Members verify it during synchronization.");
+    await api("compact",{gid:g.id});await refresh();notice("Checkpoint staged for commit.");
   });
 }
 let treeGroup=null, treePath=[];
@@ -312,12 +309,18 @@ function treePage(g){
   treePath.forEach((x,i)=>button(crumbs,x.label,()=>{treePath=treePath.slice(0,i+1);draw();}));
   if(current){
     add(view,"h2",title(current));add(view,"code",current.id);
+    if(current.object)add(view,"p",(current.title||"Object")+" · "+current.object+" · source "+current.source,"wrap");
+    if(current.kind==="allocation")showAmounts(view,current.amounts);
+    if(current.kind==="reference")add(view,"p","Target "+current.parents[1],"wrap");
+    if(current.kind==="git-change")commitObject(g,current);
+    if(current.kind==="task"){add(view,"p",current.reward+" credits");members(add(view,"p","Reviewers: "),current.required);}
+    objectActions(view,g,current);seedActions(view,g,current);
     if(current.goal)add(view,"pre",current.goal);
     if(current.term)add(view,"pre",current.term);
     if(current.text)add(view,"pre",current.text);
   }
-  for(const e of g.events.filter(e=>e.committed)){
-    if(e.kind==="reference"){
+  for(const e of g.events){
+    if(e.kind==="reference"&&e.committed){
       if(e.parents[0]!==here)continue;
       const target=events.get(e.parents[1]);if(!target)continue;
       button(view,e.title+" → "+title(target),()=>{treePath.push({id:target.id,label:e.title});draw();},"link");
@@ -325,7 +328,8 @@ function treePage(g){
       button(view,title(e),()=>{treePath.push({id:e.id,label:title(e)});draw();},"link");
     }
   }
-  if(!g.committed)return;
+  if(!g.committed||current&&!current.committed)return;
+  if(!current)seedForm(g);
   if(!current||current.kind==="task")taskForm(g,here);
   const f=form(fold(view,"Add a type or typed term"),"",()=>append(g,{kind:"binding",parents:[here],title:name.value,
     goal:type.value,...(value.value?{term:value.value}:{})}));
@@ -337,31 +341,41 @@ function treePage(g){
   for(const e of g.events.filter(e=>e.committed&&e.kind!=="reference"&&e.id!==here))add(target,"option",title(e)+" · "+short(e.id)).value=e.id;
   submit(link,"Propose reference");
 }
-function repositoryPage(g){
-  add(view,"h2","Git repository");add(view,"code","bean://"+g.id);
-  add(view,"p","Push a new proposals branch to request review. Unanimous approval advances main.");
-  add(view,"pre","git clone bean://"+g.id+" sprout\n"+"git push origin HEAD:refs/heads/proposals/my-change");
-  for(const e of g.events.filter(e=>e.kind==="git-change")){
-    const a=add(view,"article");add(a,"h3",e.ref);add(a,"p",e.commit,"wrap");add(a,"p",status(g,e));
-    button(a,"View commit diff",async()=>{const result=await api("git-diff",{gid:g.id,event:e.id});add(a,"pre",result.diff);});
-    const publication=g.events.find(x=>x.kind==="git-public"&&x.parents[0]===e.id);
-    if(publication)add(a,"p",publication.committed?"Public commit":"Publication awaiting approval");
-    else if(e.committed){
-      const d=fold(a,"Publish this commit");add(d,"p","Anyone with the sprout ID can fetch all files and ancestors reachable from this commit.");
-      button(d,"Propose public access",()=>append(g,{kind:"git-public",commit:e.commit,parents:[e.id]}));
-    }
+function commitObject(g,e){
+  button(view,"View commit diff",async()=>{const r=await api("git-diff",{gid:g.id,event:e.id});add(view,"pre",r.diff);});
+  const publication=g.events.find(x=>x.kind==="git-public"&&x.parents[0]===e.id);
+  if(publication)objectActions(view,g,publication);
+  else if(e.committed){
+    const d=fold(view,"Publish this commit");
+    add(d,"p","Anyone with the sprout ID can fetch all files and ancestors reachable from this commit.");
+    button(d,"Propose public access",()=>append(g,{kind:"git-public",commit:e.commit,parents:[e.id]}));
   }
 }
-function groupPage(g){
+function groupPage(g,home=false){
+  if(!home){
   button(view,"All sprouts",()=>{groupId=null;moduleId=null;draw();},"link");add(view,"h1",g.name);
   const bar=add(view,"div",undefined,"row");add(bar,"span",g.votes+" / "+g.members.length+" members joined","badge");
   button(bar,"Sync group",async()=>{const missing=await api("refresh",{gid:g.id});await refresh();notice(missing.length?missing.length+" members unreachable":"Group synchronized");});
-  if(!moduleId){
+  }
+  if(!moduleId&&!home){
     const tabs=add(view,"div",undefined,"section-tabs");
-    const pending=pendingReviews(ws).filter(r=>r.g.id===g.id).length;
-    for(const [id,label] of [["tree","Object tree"],["repo","Git"],["tasks","Tasks & bounties"],["points","Points"],["modules","Notes and modules"],["seeds","Seeding"],["history","History"],["reviews","Approvals"+(pending?" ("+pending+")":"")],["members","Members"]]){
+    for(const [id,label] of [["activity","Activity"],["profile","Profile"],["tree","Object tree"],["tasks","Tasks & bounties"],["points","Points"],["modules","Notes and modules"],["history","History"],["members","Members"]]){
       const b=button(tabs,label,()=>{capabilitySection=id;draw();});b.setAttribute("aria-pressed",String(capabilitySection===id));}
-    if(capabilitySection==="repo"){repositoryPage(g);return;}
+    if(capabilitySection==="activity"){
+      if(g.profile?.description)add(view,"p",g.profile.description);
+      for(const e of [...g.events].sort((a,b)=>b.tick-a.tick)){
+        const card=add(view,"article");button(card,e.title||e.description||e.kind,()=>openOwned(g,e),"link");
+        add(card,"p",status(g,e),"meta");objectActions(card,g,e);
+      }
+      if(!g.events.length)add(view,"p","No activity yet.","empty");return;
+    }
+    if(capabilitySection==="profile"){
+      profileEditor(g);
+      for(const e of g.events.filter(x=>x.kind==="profile"&&!x.committed)){
+        const a=add(view,"article");add(a,"h3",e.title);add(a,"p",e.description);objectActions(a,g,e);
+      }
+      return;
+    }
     if(capabilitySection==="tree"){treePage(g);return;}
     if(capabilitySection==="history"){historyPage(g);return;}
     if(capabilitySection==="points"){pointsPage(g);return;}
@@ -370,8 +384,6 @@ function groupPage(g){
       add(view,"h2","Members");for(const id of g.members){const p=add(view,"p",undefined,"meta wrap");member(p,id);add(p,"code",id);}
       const d=fold(view,"Invitation");add(d,"p",g.invite,"wrap");return;
     }
-    if(capabilitySection==="reviews"){reviewPage(g);return;}
-    if(capabilitySection==="seeds"){seedPolicy(g);return;}
   }
   const mods=g.events.filter(x=>x.kind==="module");
   if(!moduleId){
@@ -388,10 +400,10 @@ function groupPage(g){
       const ref=field(f,"Package URL");const cap=field(f,"Associated group capability","select");add(cap,"option","Group only").value="";
       for(const x of mods.filter(x=>x.format==="capability"&&x.committed))add(cap,"option",x.title).value=x.id;
       cap.parentElement.hidden=!mods.some(x=>x.format==="capability");ref.parentElement.hidden=true;fmt.onchange=()=>{ref.parentElement.hidden=fmt.value!=="package";cap.parentElement.hidden=fmt.value!=="markdown";};
-      submit(f,"Propose and sign module");}
+      submit(f,"Add module");}
     return;}
   const m=mods.find(x=>x.id===moduleId);if(!m)return;button(view,"All modules",()=>{moduleId=null;draw();},"link");add(view,"h2",m.title);
-  if(!m.committed){add(view,"p",status(g,m),"badge");return;}
+  if(!m.committed){add(view,"p",status(g,m),"badge");objectActions(view,g,m);return;}
   if(m.format==="package"){add(view,"pre",m.reference);return;}
   const items=g.events.filter(x=>x.module===m.id && x.kind===m.format);
   const byId=new Map(items.map(x=>[x.id,x]));const depths=new Map();
@@ -400,11 +412,11 @@ function groupPage(g){
   const heads=items.filter(x=>x.committed&&!items.some(y=>y.committed&&y.parents.includes(x.id)));
   const choices=[m,...items.filter(x=>x.committed)];
   const marks=new Map();const doc=m.format==="markdown"||m.format==="capability";
-  const pending=doc&&items.some(x=>!x.committed)?fold(view,"Proposed changes awaiting signatures"):view;
+  const pending=doc&&items.some(x=>!x.committed)?fold(view,"Proposed changes awaiting members"):view;
   const history=doc&&items.some(x=>x.committed&&!heads.includes(x))?fold(view,"Earlier revisions"):view;
   for(const x of items){const a=add(!x.committed?pending:doc&&!heads.includes(x)?history:view,"article");
     add(a,"p",short(x.id)+" · "+status(g,x)+" · parents "+x.parents.map(short).join(", "),"meta");
-    if(doc)markdown(a,x.text);else add(a,"p",x.text,"wrap");}
+    if(doc)markdown(a,x.text);else add(a,"p",x.text,"wrap");objectActions(a,g,x);seedActions(a,g,x);}
   let publish;
   const f=form(view,doc?"Write a revision":"Send a message",()=>append(g,{kind:m.format,module:m.id,text:body.value,...(publish?.checked?{publish:true}:{}),
     parents:[...marks].filter(([,e])=>e.checked).map(([id])=>id)}));
@@ -426,19 +438,23 @@ function groupPage(g){
     body.oninput=()=>{if(preview.open){area.replaceChildren();markdown(area,body.value);}};}
   const parents=fold(f,"DAG parents");for(const x of choices){const l=add(parents,"label",undefined,"check");const c=add(l,"input");c.type="checkbox";
     c.checked=heads.length?heads.includes(x):x===m;marks.set(x.id,c);l.append(x===m?"Module root":short(x.id));}
-  submit(f,doc?"Propose and sign revision":"Send message");
+  submit(f,doc?"Save revision":"Send message");
 }
-function status(g,x){return (x.committed?"Committed":"Pending")+" · "+x.votes+"/"+g.members.length+" signatures";}
-async function profilesPage(){
-  const current=ws.profile, generation=version;
-  add(view,"h1","Profiles");
-  const f=form(view,"Your public profile",async()=>{
-    await api("publish-profile",{name:name.value.trim(),description:description.value,revision:current?.revision||0});
-    await refresh();await loadNames();notice("Signed profile published.");
+function status(g,x){return (x.committed?"Committed":"Pending")+" · "+x.votes+"/"+g.members.length+" members";}
+function profileEditor(g){
+  const current=g?g.profile:ws.profile;
+  const f=form(view,g?"Sprout profile":"Your public profile",async()=>{
+    const fields={name:name.value.trim(),description:description.value};
+    if(g)await api("append",{gid:g.id,event:{kind:"profile",title:fields.name,description:fields.description,parents:[g.id]}});
+    else await api("publish-profile",{...fields,revision:current?.revision||0});
+    await stagedNotice();
   });
-  const name=field(f,"Display name","input",current?.name||"");name.required=true;name.maxLength=80;
+  const name=field(f,"Display name","input",g?g.name:(current?.name||ws.identity.name));name.required=true;name.maxLength=80;
   const description=field(f,"Description","textarea",current?.description||"");description.maxLength=2000;
-  submit(f,current?"Publish updated profile":"Publish profile");
+  if(!g||g.committed)submit(f,"Stage profile");
+}
+async function profilesPage(){
+  const generation=version;
   add(view,"h2","Published profiles");const list=add(view,"div");add(list,"p","Searching peers…","meta");
   const result=await api("profiles");if(generation!==version)return;
   list.replaceChildren();
@@ -449,22 +465,113 @@ async function profilesPage(){
   if(!result.items.length)add(list,"p","No published profiles found.","empty");
   if(result.partial)add(list,"p","Some peers or profiles could not be reached.","meta");
 }
+let homeSection="Activity";
+function openOwned(g,e){
+  tab="caps";groupId=g.id;moduleId=null;
+  if(!e){capabilitySection="activity";}
+  else{capabilitySection="tree";treeGroup=g.id;treePath=[{id:e.id,label:e.title||e.description||e.kind}];}
+  draw();
+}
+function homePage(){
+  add(view,"h1","Home");
+  const bar=add(view,"div",undefined,"section-tabs");
+  for(const name of ["Activity","Objects","Requests","Files","Sprouts","Tasks & bounties","Notes and modules","Profile"]){
+    const b=button(bar,name,()=>{homeSection=name;moduleId=null;draw();});b.setAttribute("aria-pressed",String(homeSection===name));
+  }
+  const personal=ws.groups.find(g=>g.id===ws.personal);
+  if(homeSection==="Tasks & bounties"){taskPage(personal);return;}
+  if(homeSection==="Notes and modules"){capabilitySection="modules";groupPage(personal,true);return;}
+  if(homeSection==="Profile"){profileEditor();return;}
+  let count=0;
+  if(homeSection==="Sprouts"){
+    for(const g of ws.groups){count++;button(add(view,"article"),g.name,()=>openOwned(g),"link");}
+  }else if(homeSection==="Files"){
+    for(const [path,hash] of Object.entries(ws.objects)){
+      count++;const a=add(view,"article");add(a,"strong",path);add(a,"p",hash,"meta wrap");
+      if(personal.committed){
+        const f=form(fold(a,"Share from a sprout"),"",()=>append(personal,
+          {kind:"seed",parents:[personal.id],title:path,object:hash,source:ws.identity.id}));
+        submit(f,"Seed file");
+      }
+      for(const g of [personal])for(const e of g.events.filter(e=>e.kind==="seed"&&e.object===hash)){
+        add(a,"p",g.name+" · "+status(g,e),"meta");objectActions(a,g,e);seedActions(a,g,e);
+      }
+    }
+  }else{
+    const needs=new Set(pendingReviews(ws).map(({e})=>e.id));
+    const rows=ws.groups.flatMap(g=>g.events.filter(e=>(e.author===ws.identity.id||
+      homeSection==="Activity"&&(e.signers.includes(ws.identity.id)||needs.has(e.id)))&&(homeSection!=="Requests"||e.kind==="task")).map(e=>({g,e})));
+    rows.sort((a,b)=>(b.e.tick||0)-(a.e.tick||0)||a.e.id.localeCompare(b.e.id));
+    for(const {g,e} of rows){
+      count++;const a=add(view,"article");button(a,e.title||e.description||e.kind,()=>openOwned(g,e),"link");
+      add(a,"p",g.name+" · "+e.kind+" · "+(needs.has(e.id)?"Waiting for you":status(g,e)),"meta");
+    }
+    if(homeSection==="Requests"&&ws.requests.length){count+=ws.requests.length;cards(view,ws.requests,"");}
+    if((homeSection==="Objects"||homeSection==="Activity")&&ws.profile){count++;button(add(view,"article"),ws.profile.name+" · Profile",()=>{tab="home";homeSection="Profile";draw();},"link");}
+  }
+  if(!count)add(view,"p","No "+homeSection.toLowerCase()+" for this account yet.","empty");
+}
 function draw(){
+  updateCommitCount(ws);
   version++;view.replaceChildren();notice("");for(const b of document.querySelectorAll("nav button")){if(b.dataset.tab===tab)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current");}
+  if(tab==="home"){homePage();return;}
   if(tab==="profiles"){profilesPage().catch(e=>notice(e.message));return;}
   if(tab==="search"){search().catch(e=>notice(e.message));return;}
   const g=ws.groups.find(x=>x.id===groupId);if(g)groupPage(g);else groupList();
 }
-async function refresh(){ws=await api("workspace");updateBadge(ws);$("#identity").textContent=ws.profile?.name||ws.identity.name;$("#fingerprint").textContent=ws.identity.id;draw();}
+async function refresh(){ws=await api("workspace");const picker=$("#account");picker.replaceChildren();
+  for(const a of ws.accounts)add(picker,"option",a.name+" · "+short(a.id)).value=a.id;picker.value=ws.identity.id;updateBadge(ws);$("#identity").textContent=ws.profile?.name||ws.identity.name;$("#fingerprint").textContent=ws.identity.id;draw();}
+function currentSprout(snapshot){
+  return tab==="caps"&&groupId?snapshot.groups.find(g=>g.id===groupId)||snapshot.groups.find(g=>g.id===snapshot.personal):
+    snapshot.groups.find(g=>g.id===snapshot.personal);
+}
+function updateCommitCount(snapshot){
+  const g=currentSprout(snapshot);
+  const count=(snapshot.stageCounts[g.id]||0)+(g.id===snapshot.personal?(snapshot.stageCounts.home||0):0);
+  $("#commit").textContent="Commit ("+count+")";
+}
+async function reviewDrafts(g=currentSprout(ws),excluded=new Set()){
+  const dialog=$("#staging"), rows=await api("staged",{gid:g.id});dialog.replaceChildren();
+  add(dialog,"h2","Staged changes");add(dialog,"p",(ws.profile?.name||ws.identity.name)+" · "+(g.id===ws.personal?"Home":g.name),"meta");
+  button(dialog,"Close",()=>dialog.close());
+  if(g.committed){
+    const f=form(dialog,"Stage a project file",async()=>{
+      try{await api("stage-file",{gid:g.id,path:path.value});await refresh();await reviewDrafts(g,excluded);}
+      catch(err){error.textContent=err.message;}
+    });
+    const path=field(f,"Project-relative path");path.required=true;submit(f,"Stage file");const error=add(f,"p","","meta");
+  }
+  const selected=()=>rows.filter(r=>!excluded.has(r.id)).map(r=>r.id);
+  for(const row of rows){
+    const a=add(dialog,"article"),e=row.args.event;
+    const title=row.args.path||e?.title||e?.description||(e?.module&&g.events.find(m=>m.id===e.module)?.title)||e?.kind||row.op;
+    const l=add(a,"label",undefined,"check"),c=add(l,"input");c.type="checkbox";c.checked=!excluded.has(row.id);l.append(title);
+    c.onchange=()=>{if(c.checked)excluded.delete(row.id);else excluded.add(row.id);push.disabled=!selected().length;};
+    add(a,"pre",row.diff);button(a,"Unstage",async()=>{await api("unstage",{id:row.id});await refresh();await reviewDrafts(g,excluded);});
+  }
+  const push=button(dialog,"Commit changes",async()=>{
+    try{const result=await api("commit",{gid:g.id,ids:selected()});dialog.close();await refresh();
+      notice(result.pending.length?"Committed locally. Some members still need to sync.":"Changes committed.");}
+    catch(err){add(dialog,"p",err.message,"meta");}
+  },"primary");push.disabled=!selected().length;
+  if(!rows.length)add(dialog,"p","No staged changes.");
+  if(!dialog.open)dialog.showModal();
+}
+$("#commit").onclick=()=>reviewDrafts().catch(e=>notice(e.message));
+$("#account").onchange=e=>{sessionStorage.setItem("beans-account",e.target.value);location.reload();};
 $("#refresh").onclick=()=>refresh().catch(e=>notice(e.message));
-$("#nav").onclick=e=>{if(!e.target.dataset.tab||!ws)return;tab=e.target.dataset.tab;if(tab==="caps"){groupId=null;moduleId=null;refresh().catch(e=>notice(e.message));}else draw();};
-refresh().then(loadNames).catch(e=>notice(e.message));
+$("#nav").onclick=e=>{if(!e.target.dataset.tab||!ws)return;tab=e.target.dataset.tab;moduleId=null;if(tab==="caps"){groupId=null;moduleId=null;refresh().catch(e=>notice(e.message));}else draw();};
+refresh().then(loadNames).catch(e=>{if(account && e.message==="unknown local account"){sessionStorage.removeItem("beans-account");location.reload();}else notice(e.message);});
 
 // Refresh the inbox badge without interrupting a document draft.
 setInterval(async()=>{
   if(!ws||document.hidden)return;
   try{
-    const next=await api("workspace");updateBadge(next);
-    if(tab==="caps"&&groupId&&!moduleId&&!view.querySelector("details[open]")&&!view.contains(document.activeElement)&&JSON.stringify(ws.groups)!==JSON.stringify(next.groups)){ws=next;draw();}
+    const next=await api("workspace");updateBadge(next);updateCommitCount(next);
+    const live=tab==="home"||(tab==="caps"&&groupId&&!moduleId);
+    if(live&&!view.querySelector("details[open]")&&!view.contains(document.activeElement)&&
+        JSON.stringify([ws.groups,ws.objects,ws.requests])!==JSON.stringify([next.groups,next.objects,next.requests])){
+      ws=next;draw();
+    }
   }catch{/* The next poll retries local connectivity. */}
 },7000);

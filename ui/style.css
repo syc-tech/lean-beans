@@ -6,3 +6,6 @@
 .balances{width:100%;border-collapse:collapse}.balances th,.balances td{text-align:right;padding:8px;border-bottom:1px solid #c5d3c9}.balances th:first-child,.balances td:first-child{text-align:left}.balances .wrap{max-width:32em}
 
 .profile-description{white-space:pre-wrap;overflow-wrap:anywhere}
+
+.account-menu{display:flex;align-items:center;gap:.6rem;min-width:0}.account-menu select{max-width:min(55vw,24rem);padding:6px}.identity code{overflow-wrap:anywhere}
+#staging{width:min(54rem,94vw);max-height:85vh;border:1px solid #bbc9c1;border-radius:12px;padding:24px;color:inherit}#staging::backdrop{background:#17352d66}#staging pre{background:#eff4ef;padding:12px}header{gap:8px}header .account-menu{margin-right:auto}
