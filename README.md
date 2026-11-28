@@ -278,3 +278,11 @@ Peer events include `inventory.get`, `object.get`, `mesh.announce`, `mesh.find`,
 For native stream clients, `lake exe beans serve --event-port 7332` adds a TCP listener on the same bind address. Each frame starts with a four-byte unsigned big-endian byte count followed by UTF-8 JSON. Requests carry one event each, with a 6 MiB input limit. Each reply is wrapped in `{"ok":...}` or `{"error":...}`. This listener uses plain TCP and peer permissions.
 
 Browser integrations can import `beansChannel` from `/event-channel.js` in the local workspace. Pass an **already open** WebSocket or reliable ordered RTCDataChannel and call `await beansChannel(channel).request("inventory.get", {})`. The serving end can call `beansChannel(channel, {serve:true})` to forward inbound events to its local peer-only endpoint. These channels carry one JSON text message per frame, subject to the transport's message-size limit. The application supplies the WebSocket connection or WebRTC signaling and ICE negotiation.
+
+## Bootstrap deployment
+
+Pushing to `main` starts the **Deploy bootstrap** workflow. It builds the project on Linux and runs the mailbox and relay integration tests. A successful run queues that exact commit by updating `deploy/bootstrap`. The production VM checks the deployment ref about once a minute, builds the selected revision as a dedicated system account, and atomically installs the executable. It restarts `beans.service` and checks the inventory against the pinned node fingerprint. A failed startup or identity check restores the previous binary. The service keeps its existing workspace and database.
+
+A green workflow means the revision is queued. On the VM, `sudo cat /var/lib/beans-deployment/revision` shows the commit that passed the production check. Use `journalctl -u beans-deploy.service` for deployment logs. To roll back a release intentionally, revert it on `main` and let the resulting push run through the same checks.
+
+For a replacement VM, copy the three updater scripts under `deploy/gcp` to one directory. Run `sudo bash install-updater.sh KNOWN_HOSTS NODE_FINGERPRINT` there, using GitHub's published Ed25519 host key with the host field `[ssh.github.com]:443`. Register the printed public key as a **read-only deploy key** on the private source repository, then run `sudo systemctl enable --now beans-deploy.timer`.
