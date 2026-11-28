@@ -1,0 +1,8 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Beans",
+  "version": "0.1.0",
+  "identifier": "org.leanbeans.workspace",
+  "app": { "windows": [], "withGlobalTauri": false },
+  "bundle": { "active": false }
+}

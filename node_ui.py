@@ -1,0 +1,593 @@
+"""Local UI API and signed, bounded mesh queries."""
+import base64
+import os
+import concurrent.futures
+import functools
+import ipaddress
+import json
+import secrets
+import threading
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import Request
+import beans
+import bounties
+import groups
+from beans import (CAPS, DIGEST, PEER_ERRORS, NoRedirect, ProxyHandler, build_opener, database, digest,
+                   identity_id, pack, require, seeds, signed, verify_signature)
+
+# Covers a full eight-member replica including votes. All relays enforce the same limit.
+MAX_PACKET = 6 * 1024 * 1024
+ASSETS = Path(__file__).parent / "ui" if "__file__" in globals() else None
+
+
+def local_user(server):
+    with database() as db:
+        return db.execute("SELECT * FROM users WHERE id=?", (server.identity_id,)).fetchone()
+
+
+def peer_list(server):
+    with server.mesh.lock:
+        peers = {uid: lease["url"] for uid, lease in server.mesh.leases.items() if lease["expires"] > time.time()}
+    with database() as db:
+        peers.update(seeds(db, server.identity_id))
+    peers.pop(server.identity_id, None)
+    return peers
+
+
+def proof_rows(db, owner, kind):
+    return bounties.local_records(db, owner, kind)
+
+
+PROFILE_PATH = "profiles/current.json"
+PROFILE_NS = "beans.profile.v1"
+
+
+def profile_fields(name, description):
+    require(isinstance(name,str) and 0 < len(name.strip()) <= 80 and name == name.strip()
+            and name.isprintable(), "use a display name of 1–80 printable characters")
+    require(isinstance(description,str) and len(description) <= 2000 and
+            all(c.isprintable() or c in "\n\t" for c in description), "invalid description (maximum 2000 characters)")
+
+
+@functools.lru_cache(maxsize=512)
+def checked_profile(raw, owner):
+    env = json.loads(raw)
+    body = env["body"]
+    profile_fields(body["name"], body["description"])
+    require(type(body["revision"]) is int and 0 < body["revision"] < 2**53, "invalid profile revision")
+    verify_signature(body, env["signature"], owner, PROFILE_NS)
+    return {"id":owner, "name":body["name"], "description":body["description"], "revision":body["revision"]}
+
+
+def local_profile(db, uid):
+    row = db.execute("SELECT data FROM files JOIN objects USING(hash) WHERE owner=? AND path=?",
+                     (uid,PROFILE_PATH)).fetchone()
+    if row:
+        try:
+            return checked_profile(row[0], uid)
+        except PEER_ERRORS:
+            pass
+    return None
+
+
+def publish_profile(user, args):
+    name, description = args["name"], args["description"]
+    profile_fields(name,description)
+    with database(True) as db:
+        old = local_profile(db,user["id"])
+        require(old or not db.execute("SELECT 1 FROM files WHERE owner=? AND path=?",
+                (user["id"],PROFILE_PATH)).fetchone(), "profile path is occupied by another published file")
+        revision = old["revision"] if old else 0
+        require(type(args["revision"]) is int and args["revision"] == revision,
+                "profile changed; refresh before editing")
+        env = signed(user, PROFILE_NS, {"key":user["pub"], "name":name,
+                     "description":description, "revision":revision+1})
+        beans.store(db,user["id"],PROFILE_PATH,pack(env))
+        return checked_profile(pack(env),user["id"])
+
+
+def profile_records(db, uid):
+    rows = db.execute("SELECT path,data FROM files JOIN objects USING(hash) WHERE owner=? "
+                      "AND length(data)<=32768 AND (path=? OR path GLOB ?) ORDER BY path LIMIT 65",
+                      (uid,PROFILE_PATH,"seeds/*/"+PROFILE_PATH)).fetchall()
+    items = []
+    for path, raw in rows[:64]:
+        owner = uid if path == PROFILE_PATH else path.split("/")[1]
+        try:
+            checked_profile(raw,owner)
+            items.append(json.loads(raw))
+        except PEER_ERRORS:
+            continue
+    return {"items":items,"truncated":len(rows)>64}
+
+
+def markdown_path(path):
+    return path.lower().endswith((".md", ".markdown"))
+
+
+def project_notes():
+    found = []
+    for root, dirs, names in os.walk(beans.ROOT):
+        root = Path(root)
+        dirs[:] = [d for d in dirs if not d.startswith(".") and not (root / d).is_symlink()]
+        for name in names:
+            path = root / name
+            if not name.startswith(".") and markdown_path(name) and not path.is_symlink() and path.is_file():
+                found.append(str(path.relative_to(beans.ROOT)))
+    return sorted(found)
+
+
+def read_markdown(path):
+    src = beans.ROOT / beans.file_name(path)
+    require(markdown_path(path) and src.resolve() == src and src.is_file(), "expected a project Markdown file")
+    with src.open("rb") as stream:
+        data = stream.read(beans.MAX_OBJECT + 1)
+    require(len(data) <= beans.MAX_OBJECT, "note exceeds 16 MiB")
+    return data.decode("utf-8")
+
+
+def registered_notes(db, uid):
+    index = beans.files(db, uid)
+    notes = []
+    for path, h in index.items():
+        if not markdown_path(path) or path.startswith(("seeds/", "proofs/", "releases/", "note-index/")):
+            continue
+        if path.startswith("cap-seeds/"):
+            _, gid, eid, filename = path.split("/")
+            state = groups.read(db, uid, gid)
+            if not state or eid not in groups.active_seeds(state) or filename != "note.md":
+                continue
+            event = state["events"][eid]["body"]
+            module = state["events"][event["module"]]["body"]
+            notes.append({"path": path, "hash": h, "capability": state["charter"]["body"]["name"],
+                          "group": gid, "child": event["module"], "title": module["title"]})
+            continue
+        cap = ""
+        descriptor = index.get("note-index/" + digest(path.encode()))
+        if descriptor:
+            raw = db.execute("SELECT data FROM objects WHERE hash=?", (descriptor,)).fetchone()[0]
+            env = json.loads(raw)
+            b = env["body"]
+            verify_signature(b, env["signature"], uid, "beans.note.v1")
+            if b["path"] == path and b["hash"] == h:
+                cap = b["capability"]
+        notes.append({"path": path, "hash": h, "capability": cap})
+    return notes
+
+
+def note_action(server, user, op, args):
+    uid = user["id"]
+    if op == "notes":
+        answers, partial = query(server, user, "notes", {})
+        items = [dict(n, owner=peer, name=page["name"]) for peer, page in answers.items() for n in page["items"]]
+        return {"project": project_notes(), "published": items, "partial": partial}
+    if op == "project-note":
+        return read_markdown(args["path"])
+    if op == "register-note":
+        path = args["path"]
+        require(not path.startswith(("seeds/", "releases/", "proofs/", "note-index/", "cap-seeds/")), "reserved path")
+        data = read_markdown(path).encode()
+        require(digest(data) == args["hash"], "file changed; reopen the note before registering")
+        with database(True) as db:
+            caps = CAPS + [obj["body"]["name"] for obj in proof_rows(db, uid, "handlers")]
+            cap = args["capability"]
+            require(cap == "" or cap in caps, "unknown personal capability")
+            h = beans.store(db, uid, path, data)
+            env = signed(user, "beans.note.v1", {"key": user["pub"], "path": path, "hash": h, "capability": cap})
+            beans.store(db, uid, "note-index/" + digest(path.encode()), pack(env))
+        return h
+    peer, path, h = args["owner"], args["path"], args["hash"]
+    require(DIGEST.fullmatch(peer) and DIGEST.fullmatch(h) and markdown_path(path), "invalid note")
+    data = bytearray()
+    while len(data) <= beans.MAX_OBJECT:
+        replies, _ = query(server, user, "read-note", {"path": path, "hash": h, "offset": len(data)}, peer)
+        require(peer in replies, "registered note unavailable")
+        if not data and path.startswith("cap-seeds/"):
+            check_publication(path, h, replies[peer]["certificate"])
+        chunk = base64.b64decode(replies[peer]["chunk"], validate=True)
+        require(len(chunk) <= 256 * 1024, "invalid chunk")
+        data.extend(chunk)
+        if len(chunk) < 256 * 1024:
+            break
+    require(len(data) <= beans.MAX_OBJECT and digest(data) == h, "note digest mismatch")
+    return data.decode("utf-8")
+
+
+def publication_certificate(state, eid):
+    event = state["events"][eid]
+    mid = event["body"]["module"]
+    return {"charter": state["charter"], "module": state["events"][mid], "event": event,
+            "votes": {k: state["votes"][k] for k in (eid, mid)}}
+
+
+def check_publication(path, h, cert):
+    _, gid, eid, filename = path.split("/")
+    charter = cert["charter"]
+    members = charter["body"]["members"]
+    require(filename == "note.md" and groups.hashed(charter) == gid and
+            groups.signer("charter", charter) in members, "invalid capability charter")
+    event = cert["event"]["body"]
+    require(groups.hashed(cert["event"]) == eid and event["kind"] == "markdown" and event.get("publish")
+            and digest(event["text"].encode()) == h, "invalid published revision")
+    for obj, expected in ((cert["module"], event["module"]), (cert["event"], eid)):
+        body = obj["body"]
+        require(groups.hashed(obj) == expected and body["group"] == gid and
+                groups.signer("event", obj) in members, "wrong capability event")
+        votes = cert["votes"][expected]
+        ns = "approval" if body.get("review") == "explicit-v1" else "vote"
+        require(set(votes) == set(members) and all(groups.signer(ns, vote) == voter and
+                vote["body"]["event"] == expected and vote["body"]["group"] == gid for voter,vote in votes.items()),
+                "publication needs all member signatures")
+    require(cert["module"]["body"].get("format") == "markdown", "invalid note sub-capability")
+
+
+def task_matches(task, text):
+    return text.casefold() in " ".join((task["description"], task["goal"], task["owner"])).casefold()
+
+
+def task_certificates(db, uid, text):
+    for gid, raw in db.execute("SELECT gid,state FROM replicas WHERE owner=?", (uid,)):
+        state = json.loads(raw)
+        for task in groups.tasks(gid, state):
+            publication = task["publication"]
+            if publication and not task["closed"] and task_matches(task,text):
+                ids = (task["id"], publication)
+                yield {"charter": state["charter"], "events": [state["events"][i] for i in ids],
+                       "votes": {i: state["votes"][i] for i in (gid, *ids)}}
+
+
+def verified_task(cert):
+    charter = cert["charter"]
+    gid = groups.hashed(charter)
+    members = charter["body"]["members"]
+    require(1 <= len(members) <= 8 and members == sorted(set(members)) and
+            groups.signer("charter",charter) in members, "invalid sprout roster")
+    state = {"charter":charter, "events":{}, "votes":{}}
+    def verify_votes(eid, namespace):
+        votes = cert["votes"][eid]
+        require(set(votes) == set(members) and all(groups.signer(namespace,v) == uid and
+                v["body"]["group"] == gid and v["body"]["event"] == eid for uid,v in votes.items()),
+                "incomplete sprout certificate")
+        state["votes"][eid] = votes
+    verify_votes(gid,"vote")
+    require(len(cert["events"]) == 2, "invalid task certificate")
+    for kind, event in zip(("task","publish-task"), cert["events"]):
+        body = event["body"]
+        eid = groups.hashed(event)
+        require(body["group"] == gid and body["kind"] == kind and groups.signer("event",event) in members,
+                "invalid published task")
+        verify_votes(eid,"approval")
+        groups.parents_valid(state,body,gid)
+        state["events"][eid] = event
+    return next(groups.tasks(gid,state))
+
+
+def route(server, envelope, trail, hops):
+    body = envelope["body"]
+    now = time.time()
+    require(now < body["until"] <= now + 25 and type(hops) is int and 0 <= hops <= 4 and
+            isinstance(trail, list) and len(trail) <= 4, "expired or invalid query")
+    origin = identity_id(body["key"])
+    verify_signature(body, envelope["signature"], origin, "beans.mesh.query.v1")
+    query = digest(pack(envelope))
+    uid = server.identity_id
+    empty = {"answers": [], "partial": False}
+    if uid in trail:
+        return empty
+    with server.seen_lock:
+        server.seen = {k: t for k, t in server.seen.items() if t > now}
+        if query in server.seen:
+            return empty
+        require(len(server.seen) < 2048, "mesh busy")
+        server.seen[query] = body["until"]
+    user = local_user(server)
+    args = body["args"]
+    dest = body["destination"]
+    if body["kind"] == "search":
+        term = args["text"]
+        require(isinstance(term, str) and len(term) <= 180 and dest is None, "invalid search")
+        with database() as db:
+            matches = [o for o in proof_rows(db, uid, "open") if term.casefold() in
+                       (o["body"]["goal"] + " " + user["name"]).casefold()]
+            from itertools import islice
+            published = list(islice(task_certificates(db, uid, term), 49))
+        result = {"name": user["name"], "items": matches[:48], "tasks": published[:48],
+                  "truncated": max(len(matches),len(published)) > 48}
+    elif body["kind"] == "profiles":
+        with database() as db:
+            result = profile_records(db, uid)
+    elif body["kind"] == "notes":
+        with database() as db:
+            result = {"name": user["name"], "items": registered_notes(db, uid)}
+    elif body["kind"] in ("read-note", "seed-bytes"):
+        require(isinstance(dest, str) and DIGEST.fullmatch(dest), "invalid note owner")
+        result = None
+        if uid == dest:
+            path, offset = args["path"], args["offset"]
+            require(type(offset) is int and 0 <= offset <= beans.MAX_OBJECT, "invalid offset")
+            if body["kind"] == "read-note":
+                require(markdown_path(path) and not path.startswith(("seeds/", "proofs/", "releases/", "note-index/")), "invalid note")
+            with database() as db:
+                row = db.execute("SELECT substr(data,?,?) FROM files JOIN objects USING(hash) "
+                                 "WHERE owner=? AND (path=? OR ?='seed-bytes') AND hash=? LIMIT 1",
+                                 (offset+1, 256*1024, uid, path, body["kind"], args["hash"])).fetchone()
+                certificate = None
+                if body["kind"] == "read-note" and path.startswith("cap-seeds/") and offset == 0:
+                    _, gid, eid, _ = path.split("/")
+                    state = groups.read(db, uid, gid)
+                    require(eid in groups.active_seeds(state), "publication withdrawn")
+                    certificate = publication_certificate(state, eid)
+            require(row, "note changed or unavailable")
+            result = {"chunk": base64.b64encode(row[0] or b"").decode(), "certificate": certificate}
+    elif body["kind"] == "replica":
+        require(isinstance(dest, str) and DIGEST.fullmatch(dest), "invalid destination")
+        result = None
+        if uid == dest:
+            with database(True) as db:
+                state = groups.read(db, uid, args["gid"])
+                require(state and origin in state["charter"]["body"]["members"], "group unavailable")
+                if args.get("state") is not None:
+                    state = groups.merge(db, user, args["gid"], args["state"])
+                result = state
+    else:
+        raise ValueError("unknown mesh request")
+    answers = []
+    if result is not None:
+        answers.append(signed(user, "beans.mesh.answer.v1", {"key": user["pub"], "query": query, "data": result}))
+        if dest:
+            return {"answers": answers, "partial": False}
+    peers = peer_list(server)
+    candidates = [k for k in sorted(peers) if k not in trail]
+    if dest in candidates:
+        candidates = [dest]
+    if not hops or not candidates:
+        return {"answers": answers, "partial": bool(candidates)}
+    partial = len(candidates) > 3
+    msg = pack({"request": envelope, "trail": trail + [uid], "hops": hops - 1})
+    def forward(peer):
+        req = Request(peers[peer] + "/node/relay", data=msg, headers={"Content-Type": "application/json"})
+        remaining = max(.2, body["until"] - time.time())
+        with build_opener(NoRedirect(), ProxyHandler({})).open(req, timeout=remaining) as resp:
+            raw = resp.read(MAX_PACKET + 1)
+        require(len(raw) <= MAX_PACKET, "reply too large")
+        return json.loads(raw)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        for future in concurrent.futures.as_completed([pool.submit(forward, p) for p in candidates[:3]]):
+            try:
+                sub = future.result()
+                partial |= sub["partial"]
+                for item in sub["answers"]:
+                    if len(answers) >= 64 or len(pack(answers)) + len(pack(item)) > MAX_PACKET - 2048:
+                        partial = True
+                        break
+                    answers.append(item)
+            except PEER_ERRORS:
+                partial = True
+    return {"answers": answers, "partial": partial}
+
+
+def query(server, user, kind, args, dest=None):
+    body = {"key": user["pub"], "kind": kind, "args": args, "destination": dest,
+            "until": int(time.time()) + 15, "nonce": secrets.token_hex(16)}
+    env = signed(user, "beans.mesh.query.v1", body)
+    result = route(server, env, [], 4)
+    answers = {}
+    for item in result["answers"]:
+        try:
+            b = item["body"]
+            peer = identity_id(b["key"])
+            require((not dest or peer == dest) and b["query"] == digest(pack(env)), "wrong reply")
+            verify_signature(b, item["signature"], peer, "beans.mesh.answer.v1")
+            answers[peer] = b["data"]
+        except PEER_ERRORS:
+            result["partial"] = True
+    return answers, result["partial"]
+
+
+def fetch_group_seeds(server, user, gid):
+    uid = user["id"]
+    with database(True) as db:
+        state = groups.read(db, uid, gid)
+        groups.reconcile_seeds(db, uid, gid, state)
+        wanted = groups.active_seeds(state)
+        index = beans.files(db, uid)
+    for eid, event in wanted.items():
+        path = "cap-seeds/" + gid + "/" + eid + "/object"
+        if event["kind"] != "seed" or path in index:
+            continue
+        h = event["object"]
+        for peer in dict.fromkeys([event["source"], *state["charter"]["body"]["members"]]):
+            if peer == uid:
+                continue
+            try:
+                data = bytearray()
+                while len(data) <= beans.MAX_OBJECT:
+                    replies, _ = query(server, user, "seed-bytes", {"path": "", "hash": h, "offset": len(data)}, peer)
+                    require(peer in replies, "source unavailable")
+                    chunk = base64.b64decode(replies[peer]["chunk"], validate=True)
+                    require(len(chunk) <= 256 * 1024, "invalid object chunk")
+                    data.extend(chunk)
+                    if len(chunk) < 256 * 1024:
+                        break
+                require(len(data) <= beans.MAX_OBJECT and digest(data) == h, "incorrect seed bytes")
+                with database(True) as db:
+                    if eid in groups.active_seeds(groups.read(db, uid, gid)):
+                        beans.store(db, uid, path, bytes(data))
+                break
+            except PEER_ERRORS:
+                continue
+
+
+def synchronize(server, user, gid):
+    with database() as db:
+        state = groups.read(db, user["id"], gid)
+    require(state, "unknown group")
+    incomplete = []
+    for member in state["charter"]["body"]["members"]:
+        if member == user["id"]:
+            continue
+        answer, _ = query(server, user, "replica", {"gid": gid, "state": state}, member)
+        if member not in answer:
+            incomplete.append(member)
+            continue
+        with database(True) as db:
+            state = groups.merge(db, user, gid, answer[member])
+    fetch_group_seeds(server, user, gid)
+    return incomplete
+
+
+def sync_loop(server, stop):
+    while not stop.wait(5):
+        try:
+            user = local_user(server)
+            with database() as db:
+                ids = list(db.execute("SELECT gid FROM replicas WHERE owner=?", (user["id"],)))
+            for row in ids:
+                if stop.is_set():
+                    return
+                synchronize(server, user, row[0])
+        except PEER_ERRORS as e:
+            print("beans: group sync:", e, file=beans.sys.stderr)
+
+
+def api(server, op, args):
+    user = local_user(server)
+    uid = user["id"]
+    if op == "client-context":
+        nonce = args["nonce"]
+        require(isinstance(nonce,str) and len(nonce)==48, "invalid client challenge")
+        return signed(user, "beans.client.v1", {"key":user["pub"],"project":str(beans.ROOT),"nonce":nonce})
+    if op == "publish-profile":
+        return publish_profile(user,args)
+    if op == "profiles":
+        answers, partial = query(server,user,"profiles",{})
+        profiles = {}
+        for page in answers.values():
+            try:
+                partial |= page["truncated"]
+                for env in page["items"]:
+                    uid_key = identity_id(env["body"]["key"])
+                    item = checked_profile(pack(env),uid_key)
+                    rank = (item["revision"],digest(pack(env)))
+                    if uid_key not in profiles or rank > profiles[uid_key][0]:
+                        profiles[uid_key] = (rank,item)
+            except PEER_ERRORS:
+                partial = True
+        return {"items":sorted((p for _,p in profiles.values()),key=lambda p:(p["name"].casefold(),p["id"])),
+                "partial":partial}
+    if op == "project-note-list":
+        return project_notes()
+    if op in ("notes", "register-note", "project-note", "published-note"):
+        return note_action(server, user, op, args)
+    if op == "approve":
+        groups.approve(user, args["gid"], args["event"])
+        return True
+    if op == "workspace":
+        with database(True) as db:
+            handlers = [o["body"] for o in proof_rows(db, uid, "handlers")]
+            states = [json.loads(r[0]) for r in db.execute("SELECT state FROM replicas WHERE owner=?", (uid,))]
+            services = {s["charter"]["body"].get("service") for s in states}
+            request_services = {"proof-requests"} if proof_rows(db, uid, "open") else set()
+            for service in (request_services | set(CAPS) | {h["name"] for h in handlers}) - services:
+                groups.service_group(db, user, service)
+            replicas = [groups.summary(gid, json.loads(raw)) for gid, raw in
+                        db.execute("SELECT gid,state FROM replicas WHERE owner=?", (uid,))]
+            return {"profile": local_profile(db,uid), "identity": {"id": uid, "name": user["name"]}, "peers": peer_list(server),
+                    "capabilities": CAPS, "handlers": [o["body"] for o in proof_rows(db, uid, "handlers")],
+                    "requests": [dict(o["body"], id=digest(pack(o)), owner=user["name"]) for o in proof_rows(db, uid, "open")],
+                    "groups": replicas, "objects": beans.files(db, uid)}
+    if op == "search":
+        answers, partial = query(server, user, "search", {"text": args["text"]})
+        rows = {}
+        for peer, page in answers.items():
+            try:
+                partial |= page["truncated"]
+                for cert in page.get("tasks", []):
+                    task = verified_task(cert)
+                    if task_matches(task,args["text"]):
+                        rows[task["id"]] = task
+                for obj in page["items"]:
+                    b = obj["body"]
+                    verify_signature(b, obj["signature"], peer, "beans.proof.v1.bounty")
+                    bid = digest(pack(obj))
+                    rows[bid] = dict(b, id=bid, owner=page["name"])
+            except PEER_ERRORS:
+                partial = True
+        with database() as db:
+            for gid, raw in db.execute("SELECT gid,state FROM replicas WHERE owner=?", (uid,)):
+                for task in groups.tasks(gid,json.loads(raw)):
+                    if task["closed"]:
+                        rows.pop(task["id"],None)
+                    elif task["committed"] and task_matches(task,args["text"]):
+                        rows[task["id"]] = task
+        return {"items": list(rows.values()), "nodes": len(answers), "partial": partial}
+    if op == "create":
+        return groups.create(user, args["name"], args["members"])
+    if op == "join":
+        founder, gid = args["invite"].strip().split("/")
+        require(DIGEST.fullmatch(gid) and DIGEST.fullmatch(founder), "invalid invitation")
+        answers, _ = query(server, user, "replica", {"gid": gid}, founder)
+        require(founder in answers, "founder unreachable or identity outside roster")
+        require(groups.signer("charter", answers[founder]["charter"]) == founder, "invalid founder")
+        with database(True) as db:
+            groups.merge(db, user, gid, answers[founder], joining=True)
+        synchronize(server, user, gid)
+        return gid
+    if op == "append":
+        return groups.append(user, args["gid"], args["event"])
+    if op == "refresh":
+        return synchronize(server, user, args["gid"])
+    raise ValueError("unknown workspace action")
+
+
+def local_access(handler):
+    host = handler.headers.get("Host", "")
+    port = handler.server.server_port
+    return ipaddress.ip_address(handler.client_address[0]).is_loopback and host in (
+        f"localhost:{port}", f"127.0.0.1:{port}", f"[::1]:{port}")
+
+
+def send(handler, code, data, mime):
+    handler.send_response(code)
+    handler.send_header("Content-Type", mime)
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'")
+    handler.send_header("Content-Length", str(len(data)))
+    handler.end_headers()
+    handler.wfile.write(data)
+
+
+def handle(handler, post):
+    server = handler.server
+    relay = handler.path == "/node/relay" and post
+    slots = server.relay_slots if relay else server.ui_slots
+    if not slots.acquire(blocking=False):
+        return send(handler, 503, pack({"error": "node busy"}), "application/json")
+    try:
+        if not relay:
+            require(local_access(handler), "open the workspace on localhost")
+        if not post:
+            assets = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript"),
+                      "/style.css": ("style.css", "text/css"), "/katex.js": ("vendor/katex.min.js", "text/javascript"),
+                      "/markdown.js": ("vendor/markdown-it.min.js", "text/javascript")}
+            filename, mime = assets[handler.path]
+            return send(handler, 200, (ASSETS / filename).read_bytes(), mime)
+        require(handler.headers.get_content_type() == "application/json", "JSON request required")
+        if not relay:
+            require(handler.headers.get("Origin") == "http://" + handler.headers["Host"], "origin mismatch")
+        size = int(handler.headers.get("Content-Length", 0))
+        require(0 < size <= MAX_PACKET, "invalid request size")
+        handler.connection.settimeout(16)
+        msg = json.loads(handler.rfile.read(size))
+        if relay:
+            result = route(server, msg["request"], msg["trail"], msg["hops"])
+        else:
+            result = api(server, handler.path[len("/node/ui/"):], msg)
+        send(handler, 200, pack(result), "application/json")
+    except PEER_ERRORS as e:
+        send(handler, 400, pack({"error": str(e)}), "application/json")
+    finally:
+        slots.release()

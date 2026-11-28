@@ -1,0 +1,6 @@
+/.lake/
+/.beans/
+__pycache__/
+/desktop/gen/
+/desktop/target/
+/desktop/icons/icon.png
