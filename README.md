@@ -4,11 +4,15 @@ Lean Beans is a peer-to-peer workspace for groups to share Lean proofs, notes, a
 
 ## Install
 
-Install [Lean and Lake](https://lean-lang.org/install/), Python 3.9+, Git and OpenSSH 8.2+. On Apple silicon (macOS 15+), install the Xcode Command Line Tools, download and unzip the macOS installer, then double-click **Install Beans.command**. [Download installers](https://github.com/syc-tech/lean-beans/releases/latest)
+Both options require Lean and Lake, Python 3.9+, Git and OpenSSH 8.2+. Sign in to GitHub with access to this private repository. [Install Lean and Lake](https://lean-lang.org/install/)
 
-From source on macOS or Linux, install a C compiler, Cargo and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/), then run this in the Beans source folder:
+**Apple silicon (macOS 15+).** Install the Xcode Command Line Tools (`xcode-select --install`), unzip the prebuilt installer, then double-click **Install Beans.command**. [Download the macOS binary ZIP](https://github.com/syc-tech/lean-beans/releases/download/v0.1.0/lean-beans-macos-arm64.zip)
+
+**Install with Lake (macOS or Linux).** Install a C compiler, Cargo and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/). Then clone the release and run the installer:
 
 ```sh
+git clone --branch v0.1.0 --depth 1 https://github.com/syc-tech/lean-beans.git
+cd lean-beans
 lake exe beans install-desktop
 ```
 
