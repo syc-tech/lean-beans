@@ -52,6 +52,8 @@ fi
 echo "Health check failed for $revision; restoring previous binary" >&2
 install -m 0755 "$state/previous" "$stage"
 mv -f "$stage" "$binary"
+# A crashing candidate can exhaust systemd's start limit before the probe times out.
+systemctl reset-failed beans
 systemctl restart beans
 rm -f "$state/activating"
 exit 1
