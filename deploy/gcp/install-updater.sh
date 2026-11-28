@@ -33,7 +33,7 @@ cat >/etc/systemd/system/beans-deploy.timer <<'UNIT'
 Description=Watch the Lean Beans main branch for bootstrap deployments
 [Timer]
 OnBootSec=45s
-OnUnitInactiveSec=60s
+OnUnitInactiveSec=5min
 AccuracySec=5s
 [Install]
 WantedBy=timers.target
