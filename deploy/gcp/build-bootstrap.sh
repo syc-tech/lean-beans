@@ -9,10 +9,11 @@ trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 {
     git init --quiet
-    git fetch --quiet --depth=1 "$BEANS_REMOTE" refs/heads/deploy/bootstrap
+    git fetch --quiet --depth=1 "$BEANS_REMOTE" refs/heads/main
     test "$(git rev-parse FETCH_HEAD)" = "$revision"
     git checkout --quiet --detach FETCH_HEAD
     lake build beans
-    .lake/build/bin/beans --help >/dev/null
+    python3 tests/mailbox.py
+    python3 tests/relay.py
 } >&2
 cat .lake/build/bin/beans

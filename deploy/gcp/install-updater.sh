@@ -18,7 +18,7 @@ install -m 0755 "$source_dir/build-bootstrap.sh" /usr/local/libexec/beans-build-
 install -m 0755 "$source_dir/update-bootstrap.sh" /usr/local/libexec/beans-update-bootstrap
 cat >/etc/systemd/system/beans-deploy.service <<'UNIT'
 [Unit]
-Description=Install the latest tested Lean Beans bootstrap revision
+Description=Test and install the latest Lean Beans main revision
 After=network-online.target
 Wants=network-online.target
 [Service]
@@ -30,7 +30,7 @@ Nice=10
 UNIT
 cat >/etc/systemd/system/beans-deploy.timer <<'UNIT'
 [Unit]
-Description=Watch the tested bootstrap deployment ref
+Description=Watch the Lean Beans main branch for bootstrap deployments
 [Timer]
 OnBootSec=45s
 OnUnitInactiveSec=60s

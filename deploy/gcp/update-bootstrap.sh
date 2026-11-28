@@ -9,14 +9,19 @@ export GIT_SSH_COMMAND='ssh -i /var/lib/beans-builder/deploy-key -o BatchMode=ye
 exec 9>"$state/lock"
 flock -n 9 || exit 0
 as_builder() { runuser -u beans-builder -- env HOME=/var/lib/beans-builder "$@"; }
-revision=$(as_builder git ls-remote --exit-code "$BEANS_REMOTE" refs/heads/deploy/bootstrap | cut -f1)
+main_revision() { as_builder git ls-remote --exit-code "$BEANS_REMOTE" refs/heads/main | cut -f1; }
+revision=$(main_revision)
 [[ $revision =~ ^[a-f0-9]{40}$ ]]
-if [[ -f $state/revision && $(cat "$state/revision") == "$revision" ]]; then exit 0; fi
+if [[ ! -e $state/activating && -f $state/revision && $(cat "$state/revision") == "$revision" ]]; then exit 0; fi
 echo "Building bootstrap revision $revision"
 stage=$(mktemp /usr/local/bin/.beans-deploy.XXXXXX)
 trap 'rm -f -- "$stage"' EXIT
 as_builder /usr/local/libexec/beans-build-bootstrap "$revision" >"$stage"
 test -s "$stage"
+if [[ $(main_revision) != "$revision" ]]; then
+    echo "A newer main revision arrived during testing; skipping $revision"
+    exit 0
+fi
 chmod 0755 "$stage"
 # Keep a known-good binary across a crash or interruption during activation.
 if [[ ! -e $state/activating ]]; then
