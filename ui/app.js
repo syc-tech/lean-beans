@@ -41,7 +41,7 @@ function waiting(p,g,e,action){
 const notice = msg => {$("#notice").textContent=msg;};
 async function api(op, data={}) {
   if(["append","approve","create","join","compact","publish-profile"].includes(op)){data={op_name:op,args:data};op="stage";}
-  const res=await fetch("/node/ui/"+op,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({...data,_account:account})});
+  const res=await fetch("/node/events",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({v:1,type:"ui."+op,data:{...data,_account:account}})});
   const value=await res.json(); if(!res.ok) throw Error(value.error || "Request failed"); return value;
 }
 function field(p, label, tag="input", value="") {

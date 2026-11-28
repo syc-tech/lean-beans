@@ -9,8 +9,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from urllib.request import Request
 
+import bean_events
 from beans import (ROOT, DIGEST, MAX_MANIFEST, PEER_ERRORS, database, digest, fetch, files,
                    identity_id, pack, require, seeds, signed, store, token, verify_manifest,
                    verify_signature)
@@ -215,9 +215,7 @@ def save_response(user, response):
 
 
 def post(origin, endpoint, data):
-    req = Request(origin + "/proof/" + endpoint, data=pack(data),
-                  headers={"Content-Type": "application/json"})
-    return json.loads(fetch(req, LIMIT))
+    return bean_events.call(origin,"proof."+endpoint,data,LIMIT)
 
 
 def invoke_local(user, name, bounty):
@@ -240,25 +238,14 @@ def invoke_local(user, name, bounty):
 
 
 def handle_post(handler):
-    slots = handler.server.proof_slots
-    if not slots.acquire(blocking=False):
-        return handler.send_error(503)
     try:
         size = int(handler.headers.get("Content-Length", 0))
         require(0 < size <= LIMIT, "invalid message size")
         handler.connection.settimeout(10)
-        msg = json.loads(handler.rfile.read(size))
-        with database() as db:
-            user = db.execute("SELECT * FROM users WHERE id=?", (handler.server.identity_id,)).fetchone()
-        if handler.path == "/proof/submit":
-            require(msg["body"]["mode"] == "public", "expected a public referral")
-            data = pack({"response": save_response(user, msg)})
-        else:
-            data = pack(invoke_local(user, msg["handler"], msg["bounty"]))
+        event = bean_events.event("proof."+handler.path.rsplit("/",1)[1],json.loads(handler.rfile.read(size)))
+        data = pack(bean_events.dispatch(handler.server,event))
     except PEER_ERRORS:
         return handler.send_error(400, "Invalid proof request")
-    finally:
-        slots.release()
     handler.send_response(200)
     handler.send_header("Content-Type", "application/json")
     handler.send_header("Content-Length", str(len(data)))
@@ -267,11 +254,11 @@ def handle_post(handler):
 
 
 def advertised(uid, origin, folders):
-    index = verify_manifest(json.loads(fetch(origin + "/inventory", MAX_MANIFEST)), uid)
+    index = verify_manifest(bean_events.call(origin,"inventory.get",{}), uid)
     for path, h in index.items():
         for folder, kind in folders.items():
             if path.startswith(PREFIX + folder + "/"):
-                raw = fetch(origin + "/objects/" + h, LIMIT)
+                raw = bean_events.object_bytes(origin,h,LIMIT)
                 require(digest(raw) == h, "incorrect advertisement digest")
                 obj = json.loads(raw)
                 verify(kind, obj, uid)

@@ -3,6 +3,7 @@ import Lean
 private def sources : List (String × String) := [
   ("sprout_git.py", include_str "sprout_git.py"),
   ("LIBHYDROGEN-LICENSE", include_str "crypto/vendor/LICENSE"),
+  ("bean_events.py", include_str "bean_events.py"),
   ("history.py", include_str "history.py"),
   ("replication.py", include_str "replication.py"),
   ("clients.py", include_str "clients.py"),
@@ -17,6 +18,7 @@ private def sources : List (String × String) := [
   ("beans.py", include_str "beans.py"), ("bounties.py", include_str "bounties.py"),
   ("groups.py", include_str "groups.py"), ("node_ui.py", include_str "node_ui.py"),
   ("ui/index.html", include_str "ui/index.html"), ("ui/app.js", include_str "ui/app.js"),
+  ("ui/event-channel.js", include_str "ui/event-channel.js"),
   ("ui/style.css", include_str "ui/style.css"),
   ("ui/vendor/katex.min.js", include_str "ui/vendor/katex.min.js"),
   ("ui/vendor/markdown-it.min.js", include_str "ui/vendor/markdown-it.min.js"),

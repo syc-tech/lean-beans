@@ -251,3 +251,30 @@ This version supports up to eight members, 12,000 UTF-8 bytes per chat message o
 Browse a sprout’s **Object tree** to create nested tasks, types and typed terms. Use **Add named reference** to mount the same immutable object under several parents. Signing clients check for cycles. A proof submission can select local references as Lean variables. Their signed target IDs and the exact bindings used travel with the submission. A task used as a binding denotes its goal type, a proof denotes its checked term, and a typed term denotes its value.
 
 The executable includes libhydrogen’s portable C implementation (upstream revision `05d569efd91bde52f722f29b5937df99c75d22bc`, ISC license in `crypto/vendor/LICENSE`). Each server starts a fresh transport keypair. Its existing Ed25519 identity authenticates the key in a nonce-bound mesh response. Replica bodies use libhydrogen Noise N key exchange and authenticated secret boxes. Members running incompatible releases must upgrade to exchange replicas. Source builds need a C compiler, and the resulting platform-specific Beans binary contains the crypto code.
+
+## Offline delivery through a mailbox relay
+
+A node running `lake exe beans serve` advertises `mailbox-v1`. The sender and recipient each add the same relay with `lake exe beans seed RELAY_ID RELAY_URL`. Use a loopback URL for a local demo or an HTTPS origin for a remote mailbox. Run the following commands in the indicated user's project, replacing the capitalized values.
+
+| Who | Command | Result |
+| --- | --- | --- |
+| Recipient | `lake exe beans mail register RELAY_ID` | Publishes a signed encryption address on that relay for 30 days. Repeat to renew. The recipient can now go offline. |
+| Sender | `lake exe beans mail send RELAY_ID RECIPIENT_ID note.md` | Encrypts the file for the recipient and creates a pending delivery. Save the returned ID. |
+| Recipient, later | `lake exe beans mail receive RELAY_ID` | Retrieves waiting deliveries, verifies the offers, checks decryption, commits the bytes to the local inbox and signs a receipt for each. |
+| Sender | `lake exe beans mail status RELAY_ID DELIVERY_ID` | Reports pending or verifies and returns the recipient's signed receipt. |
+| Recipient | `lake exe beans mail inbox` | Lists local delivery IDs. |
+| Recipient | `lake exe beans mail save DELIVERY_ID note.md` | Decrypts the local copy into a new file. |
+
+Each offer binds the sender, relay, recipient, ciphertext digest, expiry and a random nonce. Its canonical body hash identifies the delivery obligation. The relay signs acceptance of that ID through the offer’s expiry. Fetching a message leaves it open. A receipt signed by the named recipient for that ID, relay and digest closes it. The relay atomically removes the payload and records the signed offer and receipt for seven days. An unclaimed offer expires within seven days. Retrying the same signed offer or receipt is idempotent during its retention period. A fresh `mail send` creates a new delivery.
+
+The relay sees both identities, timing and ciphertext size. The packaged client encrypts the file before sending. Mail never invokes a handler or joins a sprout. The recipient's regular identity export includes its mailbox decryption key and local inbox. Back up the relay's project database to preserve its pending deliveries and receipt log across machine replacement. The relay accepts ciphertexts up to 128 KiB, with 1,024 pending deliveries, 32 MiB of pending payloads and 8,192 combined pending and logged entries per database.
+
+## Event API
+
+Clients send a versioned JSON event to `POST /node/events`, for example `{"v":1,"type":"inventory.get","data":{}}`. The HTTP response contains the result or an error with a non-success status. Workspace actions use `ui.<operation>` and require a workspace-enabled node, loopback access and the matching browser origin. The peer-only endpoint `/node/peer-events` always uses network-peer permissions. Existing HTTP routes translate older clients' requests into events.
+
+Peer events include `inventory.get`, `object.get`, `mesh.announce`, `mesh.find`, `mesh.self`, `relay.forward`, `proof.submit` and `proof.invoke`. The proof operations retain their explicit server opt-in. Live searches and reads use request/reply. Durable deliveries use `mail.register`, `mail.address`, `mail.offer`, `mail.list`, `mail.get`, `mail.receipt` and `mail.status`. A delivery receipt establishes an acknowledgment by the recipient. Bounty acceptance and payment have their own completion rules.
+
+For native stream clients, `lake exe beans serve --event-port 7332` adds a TCP listener on the same bind address. Each frame starts with a four-byte unsigned big-endian byte count followed by UTF-8 JSON. Requests carry one event each, with a 6 MiB input limit. Each reply is wrapped in `{"ok":...}` or `{"error":...}`. This listener uses plain TCP and peer permissions.
+
+Browser integrations can import `beansChannel` from `/event-channel.js` in the local workspace. Pass an **already open** WebSocket or reliable ordered RTCDataChannel and call `await beansChannel(channel).request("inventory.get", {})`. The serving end can call `beansChannel(channel, {serve:true})` to forward inbound events to its local peer-only endpoint. These channels carry one JSON text message per frame, subject to the transport's message-size limit. The application supplies the WebSocket connection or WebRTC signaling and ICE negotiation.

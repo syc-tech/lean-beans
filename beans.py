@@ -19,16 +19,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 
+if __name__ == "__main__":
+    sys.modules["beans"] = sys.modules[__name__]
+import bean_events
+
 ROOT = Path.cwd().resolve()
 STATE = ROOT / ".beans"
 MAX_OBJECT = 16 * 1024 * 1024
 MAX_MANIFEST = 1024 * 1024
 NAMESPACE = "lean-beans.inventory.v1"
-CAPS = ["serve-objects", "signed-inventory", "signed-releases", "mesh-lookup", "proof-bounties-v1", "forward-bounty-search", "group-replication", "markdown-notes"]
+CAPS = ["serve-objects", "signed-inventory", "signed-releases", "mesh-lookup", "proof-bounties-v1", "forward-bounty-search", "group-replication", "markdown-notes","events-v1","mailbox-v1"]
 PEER_ERRORS = (ValueError, OSError, KeyError, TypeError, AttributeError, HTTPException, subprocess.SubprocessError)
 DIGEST = re.compile(r"[0-9a-f]{64}")
 
-RELAY_CAPS = ["serve-objects", "signed-inventory", "mesh-lookup", "mesh-relay-v1"]
+RELAY_CAPS = ["serve-objects", "signed-inventory", "mesh-lookup", "mesh-relay-v1","events-v1","mailbox-v1"]
 
 
 def require(ok, message):
@@ -132,7 +136,7 @@ def initialize(create_default):
     STATE.mkdir(mode=0o700, exist_ok=True)
     STATE.chmod(0o700)
     with database(True) as db:
-        for ddl in (
+        for ddl in (*bean_events.DDL,
             "users(id TEXT PRIMARY KEY,name TEXT UNIQUE,pub TEXT,secret TEXT)",
             "seeds(owner TEXT,id TEXT,url TEXT,PRIMARY KEY(owner,id))",
             "files(owner TEXT,path TEXT,hash TEXT,PRIMARY KEY(owner,path))",
@@ -342,15 +346,13 @@ class Mesh:
                     if stop.is_set():
                         return
                     try:
-                        fetch(Request(known[peer] + "/mesh/announce", data=pack(lease),
-                                      headers={"Content-Type": "application/json"}), 1024)
+                        bean_events.call(known[peer],"mesh.announce",lease,1024)
                         # Learn signed contact announcements via the peer's keyed lookup.
                         answer = query_peer(peer, known[peer], uid)
                         for other, addr in answer["closer"].items():
                             if other not in known and other != uid:
                                 seed_values(other, addr)
-                                raw = fetch(addr + "/mesh/self", MAX_MANIFEST)
-                                candidate = json.loads(raw)
+                                candidate = bean_events.call(addr,"mesh.self",{})
                                 require(identity_id(candidate["body"]["key"]) == other, "wrong contact")
                                 self.receive(candidate)
                     except PEER_ERRORS:
@@ -361,7 +363,7 @@ class Mesh:
 
 
 def query_peer(uid, origin, target):
-    envelope = json.loads(fetch(origin + "/mesh/find/" + target, MAX_MANIFEST))
+    envelope = bean_events.call(origin,"mesh.find",{"target":target})
     body = envelope["body"]
     verify_signature(body, envelope["signature"], uid, MESH_NS)
     require(body["target"] == target, "wrong lookup target")
@@ -388,7 +390,7 @@ def discover(peers, publisher, package):
                         pending.setdefault(peer, origin)
             for record_hash in answer["records"]:
                 require(DIGEST.fullmatch(record_hash), "invalid record hash")
-                raw = fetch(url + "/objects/" + record_hash, MAX_MANIFEST)
+                raw = bean_events.object_bytes(url,record_hash,MAX_MANIFEST)
                 require(digest(raw) == record_hash, "incorrect release record bytes")
                 record = json.loads(raw)
                 body = record["body"]
@@ -455,7 +457,7 @@ def serve_git(url):
                 for tag, (body, origins) in sorted(releases.items()):
                     for origin in origins:
                         try:
-                            data = fetch(origin + "/objects/" + body["bundle"], MAX_OBJECT)
+                            data = bean_events.object_bytes(origin,body["bundle"],MAX_OBJECT)
                             require(digest(data) == body["bundle"], "incorrect bundle hash")
                             break
                         except PEER_ERRORS:
@@ -487,7 +489,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path.startswith("/node/ui/") and not self.server.workspace_enabled:
             return self.send_error(404)
-        if self.path == "/node/relay" or self.path.startswith("/node/ui/"):
+        if self.path in ("/node/events","/node/peer-events","/node/relay") or self.path.startswith("/node/ui/"):
             import node_ui
             return node_ui.handle(self, True)
         if self.path in ("/proof/submit", "/proof/invoke"):
@@ -501,40 +503,36 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", 0))
             require(0 < size <= MAX_MANIFEST, "invalid announcement length")
             self.connection.settimeout(10)
-            self.server.mesh.receive(json.loads(self.rfile.read(size)))
+            bean_events.dispatch(self.server,bean_events.event("mesh.announce",json.loads(self.rfile.read(size))))
         except PEER_ERRORS:
             return self.send_error(400)
         self.send_response(204)
         self.end_headers()
 
     def do_GET(self):
-        if self.path in ("/", "/style.css", "/app.js", "/katex.js", "/markdown.js"):
+        if self.path in ("/", "/style.css", "/app.js", "/event-channel.js", "/katex.js", "/markdown.js"):
             if not self.server.workspace_enabled:
                 return self.send_error(404)
             import node_ui
             return node_ui.handle(self, False)
-        with database() as db:
-            user = db.execute("SELECT * FROM users WHERE id=?", (self.server.identity_id,)).fetchone()
-            if self.path == "/inventory":
-                data, kind = manifest(db, user, self.server.capabilities), "application/json"
-            elif self.path.startswith("/mesh/find/") and DIGEST.fullmatch(self.path[11:]):
-                data = pack(mesh_lookup(db, user, self.path[11:], self.server.mesh))
-                kind = "application/json"
-            elif self.path == "/mesh/self":
-                with self.server.mesh.lock:
-                    lease = self.server.mesh.leases.get(user["id"])
-                if not lease:
-                    return self.send_error(404)
-                data, kind = pack(signed(user, MESH_NS, lease)), "application/json"
-            elif self.path.startswith("/objects/") and DIGEST.fullmatch(self.path[9:]):
-                row = db.execute("SELECT data FROM objects JOIN files USING(hash) "
-                                 "WHERE owner=? AND hash=? LIMIT 1",
-                                 (user["id"], self.path[9:])).fetchone()
-                if row is None:
-                    return self.send_error(404)
-                data, kind = row[0], "application/octet-stream"
-            else:
-                return self.send_error(404)
+        if self.path == "/inventory":
+            kind,args = "inventory.get",{}
+        elif self.path.startswith("/mesh/find/"):
+            kind,args = "mesh.find",{"target":self.path[11:]}
+        elif self.path == "/mesh/self":
+            kind,args = "mesh.self",{}
+        elif self.path.startswith("/objects/"):
+            kind,args = "object.get",{"hash":self.path[9:]}
+        else:
+            return self.send_error(404)
+        try:
+            result = bean_events.dispatch(self.server,bean_events.event(kind,args))
+        except PEER_ERRORS:
+            return self.send_error(404)
+        if kind == "object.get":
+            data,kind = base64.b64decode(result["bytes"]), "application/octet-stream"
+        else:
+            data,kind = pack(result),"application/json"
         self.send_response(200)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(data)))
@@ -547,9 +545,9 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def fetch(url, limit):
+def fetch(url, limit, timeout=10):
     opener = build_opener(ProxyHandler({}), NoRedirect())
-    with opener.open(url, timeout=10) as response:
+    with opener.open(url, timeout=timeout) as response:
         data = response.read(limit + 1)
     require(len(data) <= limit, "peer response too large")
     return data
@@ -560,13 +558,13 @@ def sync_peer(uid, name):
         owner = resolve_identity(db, name)["id"]
         url = seeds(db, owner).get(uid)
     require(url, "add this seed peer first")
-    index = verify_manifest(json.loads(fetch(url + "/inventory", MAX_MANIFEST)), uid)
+    index = verify_manifest(bean_events.call(url,"inventory.get",{}), uid)
     # Only mirror original publications so replicas do not recursively copy caches.
     index = {path: h for path, h in index.items() if not path.startswith(("seeds/", "cap-seeds/"))}
     # Keep peer-authored names separate from our own publications.
     with tempfile.TemporaryDirectory() as directory:
         for h in set(index.values()):
-            data = fetch(url + "/objects/" + h, MAX_OBJECT)
+            data = bean_events.object_bytes(url,h,MAX_OBJECT)
             require(digest(data) == h, "peer returned incorrect object bytes")
             (Path(directory) / h).write_bytes(data)
         with database(True) as db:
@@ -588,6 +586,11 @@ def export_user(db, user, target):
     backup = {"format": "beans-identity-v1", "name": user["name"], "key": user["pub"],
               "secret": user["secret"], "seeds": seeds(db, user["id"]),
               "files": index, "objects": objects}
+    mail_key = db.execute("SELECT keys FROM mail_keys WHERE owner=?",(user["id"],)).fetchone()
+    if mail_key:
+        backup["mail_key"] = mail_key[0].hex()
+    backup["inbox"] = [[mid,json.loads(offer),base64.b64encode(data).decode()] for mid,offer,data in
+                       db.execute("SELECT id,offer,payload FROM mail_inbox WHERE owner=?",(user["id"],))]
     backup["groups"] = [json.loads(r[0]) for r in db.execute("SELECT state FROM replicas WHERE owner=?", (user["id"],))]
     backup["history_settings"]=[r[0] for r in db.execute("SELECT gid FROM history_settings WHERE owner=?",(user["id"],))]
     backup["history_cache"]=[[gid,i,n,json.loads(raw)] for gid,i,n,raw in db.execute(
@@ -628,6 +631,14 @@ def import_user(db, target, name):
             require(voter in state["charter"]["body"]["members"] and groups.signer(ns,v)==voter and
                     v["body"]["group"]==gid and v["body"]["event"]==i,"invalid cached signature")
         db.execute("INSERT INTO history_cache VALUES(?,?,?,?,?)",(uid,gid,i,n,pack(entry)))
+    if "mail_key" in b:
+        keys = bytes.fromhex(b["mail_key"])
+        require(len(keys)==64,"invalid mailbox key")
+        db.execute("INSERT INTO mail_keys VALUES(?,?)",(uid,keys))
+    for mid, offer, encoded in b.get("inbox",[]):
+        payload = base64.b64decode(encoded,validate=True)
+        bean_events.checked_delivery(uid,mid,offer,payload)
+        db.execute("INSERT INTO mail_inbox VALUES(?,?,?,?)",(uid,mid,pack(offer),payload))
     for kind, rid, data in b.get("proof_records", []):
         require(kind == "response" and digest(pack(json.loads(data))) == rid, "invalid saved response")
         db.execute("INSERT INTO proof_private VALUES(?,?,?,?)", (uid, kind, rid, data))
@@ -691,11 +702,13 @@ def main():
             sub.add_argument(p)
         if cmd == "serve":
             sub.add_argument("--relay-only", action="store_true", help=argparse.SUPPRESS)  # compatibility with deployed units
+            sub.add_argument("--event-port",type=int,help="also serve length-prefixed JSON events over TCP")
             sub.add_argument("--workspace",action="store_true",help="also provide the local workspace UI")
         if cmd == "import":
             sub.add_argument("--name", help="local name for the restored identity")
     import bounties
     bounties.arguments(subs)
+    bean_events.arguments(subs)
     parser.add_argument("--forward", action="store_true", help="automatically refer matching public beans")
     parser.add_argument("--serve-proofs",action="store_true",help="accept peer proof submissions and invoke registered local handlers")
     parser.add_argument("--sync-sprouts",action="store_true",help="accept member pushes and automatically validate and synchronize joined sprouts")
@@ -751,6 +764,10 @@ def main():
             server.forward_proofs = a.forward and primary
             if server.forward_proofs:
                 threading.Thread(target=bounties.forward_loop, args=(user, stop), daemon=True).start()
+            if primary:
+                threading.Thread(target=bean_events.expiry_loop,args=(stop,),daemon=True).start()
+            if primary and getattr(a,"event_port",None) is not None:
+                bean_events.start_tcp(server,a.event_port,stop)
             if a.advertise and primary:
                 _, origin = seed_values(user["id"], a.advertise)
                 if urlsplit(origin).port == 0:
@@ -758,6 +775,10 @@ def main():
                 threading.Thread(target=server.mesh.announce, args=(user["id"], origin, stop),
                                  daemon=True).start()
         clients.start(a, user, ThreadingHTTPServer, Handler, configure)
+    elif a.cmd == "mail":
+        with database() as db:
+            user = resolve_identity(db,a.identity)
+        print(json.dumps(bean_events.command(a,user)))
     elif hasattr(a, "proof_action"):
         with database() as db:
             user = resolve_identity(db, a.identity)
@@ -834,5 +855,4 @@ def entry():
 
 
 if __name__ == "__main__":
-    sys.modules["beans"] = sys.modules[__name__]
     entry()

@@ -10,14 +10,13 @@ import threading
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
-from urllib.request import Request
 import beans
 import bounties
 import groups
 import sprout_git
 import replication
 import history
-from beans import (CAPS, DIGEST, PEER_ERRORS, NoRedirect, ProxyHandler, build_opener, database, digest,
+from beans import (CAPS, DIGEST, PEER_ERRORS, database, digest,
                    identity_id, pack, require, seeds, signed, verify_signature)
 
 # Covers a full eight-member replica including votes. All relays enforce the same limit.
@@ -371,14 +370,10 @@ def route(server, envelope, trail, hops):
     if not hops or not candidates:
         return {"answers": answers, "partial": bool(candidates)}
     partial = len(candidates) > 3
-    msg = pack({"request": envelope, "trail": trail + [uid], "hops": hops - 1})
+    msg = {"request":envelope, "trail":trail+[uid], "hops":hops-1}
     def forward(peer):
-        req = Request(peers[peer] + "/node/relay", data=msg, headers={"Content-Type": "application/json"})
         remaining = max(.2, body["until"] - time.time())
-        with build_opener(NoRedirect(), ProxyHandler({})).open(req, timeout=remaining) as resp:
-            raw = resp.read(MAX_PACKET + 1)
-        require(len(raw) <= MAX_PACKET, "reply too large")
-        return json.loads(raw)
+        return beans.bean_events.call(peers[peer],"relay.forward",msg,MAX_PACKET,remaining)
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         for future in concurrent.futures.as_completed([pool.submit(forward, p) for p in candidates[:3]]):
             try:
@@ -813,7 +808,8 @@ def send(handler, code, data, mime):
 
 def handle(handler, post):
     server = handler.server
-    relay = handler.path == "/node/relay" and post
+    events = handler.path in ("/node/events","/node/peer-events") and post
+    relay = (events or handler.path == "/node/relay") and post
     slots = server.relay_slots if relay else server.ui_slots
     if not slots.acquire(blocking=False):
         return send(handler, 503, pack({"error": "node busy"}), "application/json")
@@ -823,7 +819,8 @@ def handle(handler, post):
         if not post:
             assets = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript"),
                       "/style.css": ("style.css", "text/css"), "/katex.js": ("vendor/katex.min.js", "text/javascript"),
-                      "/markdown.js": ("vendor/markdown-it.min.js", "text/javascript")}
+                      "/markdown.js": ("vendor/markdown-it.min.js", "text/javascript"),
+                      "/event-channel.js": ("event-channel.js", "text/javascript")}
             filename, mime = assets[handler.path]
             return send(handler, 200, (ASSETS / filename).read_bytes(), mime)
         require(handler.headers.get_content_type() == "application/json", "JSON request required")
@@ -833,12 +830,13 @@ def handle(handler, post):
         require(0 < size <= MAX_PACKET, "invalid request size")
         handler.connection.settimeout(16)
         msg = json.loads(handler.rfile.read(size))
-        if relay:
-            result = route(server, msg["request"], msg["trail"], msg["hops"])
-        else:
-            account=msg.pop("_account",None)
-            target=server.account_node(account) if account else server
-            result = api(target, handler.path[len("/node/ui/"):], msg)
+        import bean_events
+        if not events:
+            kind = "relay.forward" if relay else "ui."+handler.path[len("/node/ui/"):]
+            msg = bean_events.event(kind,msg)
+        workspace = (handler.path != "/node/peer-events" and server.workspace_enabled and
+                     local_access(handler) and handler.headers.get("Origin") == "http://" + handler.headers["Host"])
+        result = bean_events.dispatch(server,msg,workspace=workspace)
         send(handler, 200, pack(result), "application/json")
     except PEER_ERRORS as e:
         send(handler, 400, pack({"error": str(e)}), "application/json")

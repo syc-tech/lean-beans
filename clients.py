@@ -25,7 +25,7 @@ PROJECT_MARKER = ".leanbeans-desktop-v1"
 
 
 def request(url, op, **args):
-    req = Request(url+"/node/ui/"+op,data=beans.pack(args),
+    req = Request(url+"/node/events",data=beans.pack(beans.bean_events.event("ui."+op,args)),
                   headers={"Origin":url,"Content-Type":"application/json"})
     try:
         return json.loads(beans.fetch(req, 32*1024*1024))
@@ -176,7 +176,7 @@ def install_desktop():
     # Stage only distributable code. Project databases and keys belong to the calling workspace.
     app=root/"app"
     app.mkdir(exist_ok=True)
-    for name in ("beans.py","sprout_git.py","history.py","replication.py","node_ui.py","groups.py","bounties.py","clients.py","tui.py","lean-toolchain"):
+    for name in ("beans.py","bean_events.py","sprout_git.py","history.py","replication.py","node_ui.py","groups.py","bounties.py","clients.py","tui.py","lean-toolchain"):
         atomic_write(app/name,(SOURCE/name).read_bytes())
     for name in ("ui","desktop"):
         if (SOURCE/name).resolve()!=(app/name).resolve():

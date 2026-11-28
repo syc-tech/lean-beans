@@ -21,13 +21,14 @@ def cli(project, *args, selection="", identity=None, success=True):
 
 
 @contextmanager
-def server(project, name, advertise=False, forward=False, stderr=None, sync_sprouts=False, serve_proofs=False, workspace=False, implicit=False):
+def server(project, name, advertise=False, forward=False, stderr=None, sync_sprouts=False, serve_proofs=False, workspace=False, implicit=False, event_port=None):
     options = ["--advertise", "http://127.0.0.1:0"] if advertise else []
     if forward:
         options.append("--forward")
     if sync_sprouts:options.append("--sync-sprouts")
     if serve_proofs:options.append("--serve-proofs")
     if not implicit:options.append("serve")
+    if event_port is not None:options.extend(["--event-port", str(event_port)])
     if workspace:options.append("--workspace")
     proc = subprocess.Popen([EXE, "--identity", name, "--port", "0", *options], cwd=project,
                             env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

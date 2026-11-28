@@ -16,7 +16,7 @@ target beansCrypto pkg : FilePath := do
 lean_lib BeansRuntime where
   moreLinkObjs := #[`@/beansCrypto]
   needs :=
-  #[`@/cryptoLicense, `@/sproutGitSource, `@/historySource, `@/replicationSource, `@/serverSource, `@/proofSource, `@/groupsSource, `@/workspaceSource, `@/workspaceHtml, `@/workspaceJs,
+  #[`@/channelSource, `@/eventSource, `@/cryptoLicense, `@/sproutGitSource, `@/historySource, `@/replicationSource, `@/serverSource, `@/proofSource, `@/groupsSource, `@/workspaceSource, `@/workspaceHtml, `@/workspaceJs,
     `@/workspaceCss, `@/mathRenderer, `@/markdownRenderer, `@/mathLicense, `@/markdownLicense, `@/clientSource,
     `@/terminalSource, `@/runtimeToolchain, `@/desktopLock, `@/desktopCrate, `@/desktopConfig, `@/desktopBuild,
     `@/desktopMain, `@/desktopIcon]
@@ -26,7 +26,7 @@ lean_lib SproutTask
 @[default_target] lean_exe beans where
   root := `Main
   needs :=
-  #[`@/cryptoLicense, `@/sproutGitSource, `@/historySource, `@/replicationSource, `@/serverSource, `@/proofSource, `@/groupsSource, `@/workspaceSource, `@/workspaceHtml, `@/workspaceJs,
+  #[`@/channelSource, `@/eventSource, `@/cryptoLicense, `@/sproutGitSource, `@/historySource, `@/replicationSource, `@/serverSource, `@/proofSource, `@/groupsSource, `@/workspaceSource, `@/workspaceHtml, `@/workspaceJs,
     `@/workspaceCss, `@/mathRenderer, `@/markdownRenderer, `@/mathLicense, `@/markdownLicense, `@/clientSource,
     `@/terminalSource, `@/runtimeToolchain, `@/desktopLock, `@/desktopCrate, `@/desktopConfig, `@/desktopBuild,
     `@/desktopMain, `@/desktopIcon]
@@ -34,10 +34,14 @@ lean_lib SproutTask
 @[default_target] lean_exe «git-remote-beans» where
   root := `GitRemoteBeans
   needs :=
-  #[`@/cryptoLicense, `@/sproutGitSource, `@/historySource, `@/replicationSource, `@/serverSource, `@/proofSource, `@/groupsSource, `@/workspaceSource, `@/workspaceHtml, `@/workspaceJs,
+  #[`@/channelSource, `@/eventSource, `@/cryptoLicense, `@/sproutGitSource, `@/historySource, `@/replicationSource, `@/serverSource, `@/proofSource, `@/groupsSource, `@/workspaceSource, `@/workspaceHtml, `@/workspaceJs,
     `@/workspaceCss, `@/mathRenderer, `@/markdownRenderer, `@/mathLicense, `@/markdownLicense, `@/clientSource,
     `@/terminalSource, `@/runtimeToolchain, `@/desktopLock, `@/desktopCrate, `@/desktopConfig, `@/desktopBuild,
     `@/desktopMain, `@/desktopIcon]
+
+input_file channelSource where path := "ui/event-channel.js"
+
+input_file eventSource where path := "bean_events.py"
 
 input_file proofSource where path := "bounties.py"
 
